@@ -29,8 +29,8 @@ _FLOAT_RE = re.compile(
     re.IGNORECASE,
 )
 _LIST_SPLIT_RE = re.compile(r"(?:\s*(?:,|;|\band\b)\s*|\n+\s*(?:[-*•]\s*)?)")
-_TRUTHY: frozenset[str] = frozenset({"true", "yes", "enabled", "on", "1"})
-_FALSY: frozenset[str] = frozenset({"false", "no", "disabled", "off", "0"})
+_TRUTHY: frozenset[str] = frozenset({"true", "yes", "enabled", "1"})
+_FALSY: frozenset[str] = frozenset({"false", "no", "disabled", "none", "0"})
 _STOPWORDS: frozenset[str] = frozenset(
     {
         "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for", "from",
@@ -172,6 +172,10 @@ def parse_value(
 
     if field_type == "bool":
         tokens = re.findall(r"[a-z0-9]+", cleaned.lower())
+        if tokens == ["on"]:
+            return True, "ok"
+        if tokens == ["off"]:
+            return False, "ok"
         has_true = any(t in _TRUTHY for t in tokens)
         has_false = any(t in _FALSY for t in tokens)
         if has_true and not has_false:
@@ -340,10 +344,9 @@ def main() -> None:
 
     schema = load_schema(args.schema)
     device = _pick_device()
-    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    print(f"Loading {args.model_id} + {args.adapter} on {device}...", file=sys.stderr)
-
+    dtype = torch.bfloat16 if device.type in ("cuda", "mps") else torch.float32
     cfg = config_from_adapter(args.adapter, GraftConfig(model_id=args.model_id))
+    print(f"Loading {cfg.model_id} + {args.adapter} on {device}...", file=sys.stderr)
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
     model = QwenPointerLM(cfg).to(device=device, dtype=dtype)
     model.load_adapter(args.adapter)

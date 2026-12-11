@@ -49,8 +49,11 @@ class TestExtractParsers(unittest.TestCase):
         c = ("[cfg.py:1]",)
         self.assertEqual(parse_value("[cfg.py:1] true", c, "bool"), (True, "ok"))
         self.assertEqual(parse_value("[cfg.py:1] enabled", c, "bool"), (True, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] on", c, "bool"), (True, "ok"))
         self.assertEqual(parse_value("[cfg.py:1] False", c, "bool"), (False, "ok"))
         self.assertEqual(parse_value("[cfg.py:1] disabled", c, "bool"), (False, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] off", c, "bool"), (False, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] No pool on property", c, "bool"), (False, "ok"))
         self.assertEqual(parse_value("[cfg.py:1] enabled or disabled", c, "bool"), (None, "parse_error"))
 
     def test_list_parsing(self) -> None:
