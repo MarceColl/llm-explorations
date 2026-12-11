@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 *.safetensors
 *.npz
+*.parquet
+*_index/
+adapters/
+schema.json

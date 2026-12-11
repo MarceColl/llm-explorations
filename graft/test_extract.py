@@ -193,6 +193,29 @@ class TestExtractParsers(unittest.TestCase):
         rendered = format_highlighted_excerpt(excerpt, "102.2", ansi=False)
         self.assertIn(">>> Its municipal area is [102.2] square kilometers. <<<", rendered)
 
+    def test_v6_default_cross_layers_and_adapter_discovery(self) -> None:
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from graft import default_cross_layers
+        from graft.cli import discover_adapter
+
+        self.assertEqual(default_cross_layers("Qwen/Qwen2.5-1.5B-Instruct", 2), (3, 8, 13, 18, 23, 27))
+        self.assertEqual(default_cross_layers("Qwen/Qwen2.5-1.5B-Instruct", 10), (10, 13, 16, 19, 22, 25))
+        self.assertEqual(default_cross_layers("Qwen/Qwen2.5-0.5B-Instruct", 8), (8, 11, 13, 16, 18, 21))
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / "qwen_pointer_v4_adapter.safetensors"
+            b = root / "qwen_pointer_v6_1_5b_s10_adapter.safetensors"
+            a.write_bytes(b"old")
+            b.write_bytes(b"new")
+            import os
+
+            os.utime(a, (1000, 1000))
+            os.utime(b, (2000, 2000))
+            self.assertEqual(discover_adapter(search_dirs=(root,)), b)
+
 
 if __name__ == "__main__":
     unittest.main()

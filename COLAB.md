@@ -1,37 +1,36 @@
-# Training `QwenPointerLM` on Colab Pro+ (A100 / L4)
+# Training `QwenPointerLM` on Colab Pro+ (L4 / A100)
 
-Paste these 3 cells into a **Colab Pro+ GPU runtime (A100 recommended)**:
-
-### Cell 1 — Setup & clone
+### 1. Setup on Colab GPU runtime
 ```python
 !pip install -q torch transformers datasets safetensors
-# Upload or git clone this repo into /content/llm-explorations
 %cd /content/llm-explorations
 ```
 
-### Cell 2 — Train (~15–25 min on A100)
-```python
-!python -m graft.train \
-  --steps 2000 \
-  --batch-size 8 \
-  --grad-accum 4 \
-  --lr 2e-4 \
-  --eval-every 400 \
-  --save qwen_pointer_adapter.safetensors
+### 2. Train `v6` (`Qwen2.5-1.5B-Instruct`, `span_layers=10`)
+Uses ~13.4 GB VRAM on an L4 (~35 min for 800 steps):
+```bash
+python -u -m graft.train \
+  --model-id Qwen/Qwen2.5-1.5B-Instruct \
+  --span-layers 10 \
+  --cross-layers 10,13,16,19,22,25 \
+  --steps 800 \
+  --batch-size 2 \
+  --grad-accum 16 \
+  --lr 3e-4 \
+  --gate-lr-mult 30.0 \
+  --abstain-max 1500 \
+  --conflict-max 0 \
+  --eval-every 200 \
+  --save qwen_pointer_v6_1_5b_s10_adapter.safetensors
 ```
 
-### Cell 3 — Download the ~45 MB adapter to your Mac
+### 3. Download the ~125 MB adapter to your Mac
 ```python
 from google.colab import files
-files.download("qwen_pointer_adapter.safetensors")
+files.download("qwen_pointer_v6_1_5b_s10_adapter.safetensors")
 ```
 
----
-
-### Query any real folder on your Mac
-Drop `qwen_pointer_adapter.safetensors` into this repo and run:
-
+Drop the downloaded `.safetensors` file in `~/Downloads/` or `./adapters/` — `graft` auto-discovers the newest adapter automatically:
 ```bash
-uv run --with torch --with transformers --with safetensors \
-  python -m graft.ask --dir /path/to/your/folder --adapter qwen_pointer_adapter.safetensors
+uv run --extra mlx graft ask examples/conflict_demo
 ```

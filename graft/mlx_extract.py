@@ -146,7 +146,11 @@ class MLXPointerEngine:
 
         cross_idxs = sorted({int(k.split(".")[1]) for k in weights if k.startswith("cross_layers.")})
         lora_idxs = sorted({int(k.split(".")[3]) for k in weights if k.startswith("base.model.layers.") and ".lora_a." in k})
-        self.span_layers = lora_idxs[0] if lora_idxs else 2
+        self.span_layers = (
+            int(meta["span_layers"])
+            if "span_layers" in meta
+            else (lora_idxs[0] if lora_idxs else 2)
+        )
         self.cross_layers: dict[int, _MLXCrossAttn] = {
             i: _MLXCrossAttn(f"cross_layers.{i}", weights, self.d_model) for i in cross_idxs
         }

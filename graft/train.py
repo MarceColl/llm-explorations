@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 from transformers import AutoTokenizer
 
+from graft import default_cross_layers
 from graft.chunker import build_chunk_index
 from graft.data import (
     ABSTAIN_TEXT,
@@ -95,6 +96,7 @@ def evaluate(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-id", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
+    parser.add_argument("--span-layers", type=int, default=2, help="Frozen prefix layers used to encode memory slots")
     parser.add_argument("--cross-layers", type=str, default=None, help="Comma-separated layer indices for cross-attention")
     parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -121,15 +123,11 @@ def main() -> None:
 
     if args.cross_layers:
         cross_layers = tuple(int(x.strip()) for x in args.cross_layers.split(",") if x.strip())
-    elif "1.5b" in args.model_id.lower():
-        cross_layers = (3, 8, 13, 18, 23, 27)
-    elif "3b" in args.model_id.lower():
-        cross_layers = (5, 11, 17, 23, 29, 35)
     else:
-        cross_layers = GraftConfig.cross_attn_layers
+        cross_layers = default_cross_layers(args.model_id, args.span_layers)
 
-    cfg = GraftConfig(model_id=args.model_id, cross_attn_layers=cross_layers)
-    print(f"Config: model={cfg.model_id} | cross_layers={cfg.cross_attn_layers}")
+    cfg = GraftConfig(model_id=args.model_id, span_layers=args.span_layers, cross_attn_layers=cross_layers)
+    print(f"Config: model={cfg.model_id} | span_layers={cfg.span_layers} | cross_layers={cfg.cross_attn_layers}")
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
     model = QwenPointerLM(cfg).to(device)
     if use_bf16:

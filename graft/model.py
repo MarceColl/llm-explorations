@@ -53,11 +53,16 @@ def config_from_adapter(path: str | Path, base_cfg: GraftConfig = GraftConfig())
         0,
     )
     k_slots = int(loaded["slot_id_emb.weight"].shape[0]) if "slot_id_emb.weight" in loaded else base_cfg.k_slots
+    span_layers = (
+        int(meta["span_layers"])
+        if "span_layers" in meta
+        else (lora_idxs[0] if lora_idxs else base_cfg.span_layers)
+    )
     return GraftConfig(
         model_id=model_id,
         k_slots=k_slots,
         max_span_len=base_cfg.max_span_len,
-        span_layers=lora_idxs[0] if lora_idxs else base_cfg.span_layers,
+        span_layers=span_layers,
         cross_attn_layers=tuple(cross_idxs) if cross_idxs else base_cfg.cross_attn_layers,
         lora_rank=lora_rank,
         lora_alpha=base_cfg.lora_alpha,
@@ -389,7 +394,11 @@ class QwenPointerLM(nn.Module):
             for name, param in self.named_parameters()
             if param.requires_grad
         }
-        save_file(state, str(path), metadata={"model_id": self.cfg.model_id})
+        save_file(
+            state,
+            str(path),
+            metadata={"model_id": self.cfg.model_id, "span_layers": str(self.cfg.span_layers)},
+        )
 
     def load_adapter(self, path: str | Path) -> None:
         loaded = load_file(str(path))
