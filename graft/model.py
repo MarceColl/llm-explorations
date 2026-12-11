@@ -412,7 +412,7 @@ def tokenize_slots(
     mask_rows: list[list[int]] = []
     for i in range(cfg.k_slots):
         if i < len(slots):
-            text = f"{slots[i].file}: {slots[i].text}"
+            text = f"{slots[i].file}: {slots[i].format_scoped_text()}"
             toks = tokenizer.encode(text, add_special_tokens=False)[: cfg.max_span_len]
             if not toks:
                 toks = [pad_id]
@@ -752,13 +752,17 @@ def _read_single_candidate(
                 "Extract the exact answer to the question using ONLY the provided snippet. "
                 "Reply with ONLY the exact value (keeping any unit like 'per minute' or 'per second') "
                 "or concise phrase verbatim from the snippet — no extra commentary. "
-                "If the snippet is for a different environment/scope than asked or does not answer the question, "
-                "reply exactly: Not found."
+                "If the snippet is about a different subject, entity, property, or environment/scope than the question asks about, "
+                "or does not contain the answer, reply exactly: Not found."
             ),
         },
         {
             "role": "user",
-            "content": f"Snippet ({cand.citation}):\n{cand.chunk.text}\n\nQuestion: {question.strip()}",
+            "content": (
+                f"Snippet ({cand.citation}"
+                + (f" | {cand.chunk.context}" if cand.chunk.context else "")
+                + f"):\n{cand.chunk.text}\n\nQuestion: {question.strip()}"
+            ),
         },
     ]
     txt, r_prob, min_p, plen, glen = _base_generate_with_probs(
@@ -853,8 +857,12 @@ def generate_joint_read(
             "role": "user",
             "content": (
                 f"Question: {question.strip()}\n\n"
-                f"Source A ({c1.citation}):\n{c1.chunk.text}\nExtracted A: {o1.raw_answer}\n\n"
-                f"Source B ({c2.citation}):\n{c2.chunk.text}\nExtracted B: {o2.raw_answer}\n\n"
+                f"Source A ({c1.citation}"
+                + (f" | {c1.chunk.context}" if c1.chunk.context else "")
+                + f"):\n{c1.chunk.text}\nExtracted A: {o1.raw_answer}\n\n"
+                f"Source B ({c2.citation}"
+                + (f" | {c2.chunk.context}" if c2.chunk.context else "")
+                + f"):\n{c2.chunk.text}\nExtracted B: {o2.raw_answer}\n\n"
                 "Do Source A and Source B directly contradict each other? Reply Yes or No."
             ),
         },

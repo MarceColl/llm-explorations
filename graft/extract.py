@@ -47,7 +47,7 @@ def compute_term_coverage(query: str, slots: Sequence[Chunk]) -> float:
         return 1.0 if slots else 0.0
     slot_terms: set[str] = set()
     for c in slots:
-        slot_terms.update(_terms(f"{c.file} {c.text}"))
+        slot_terms.update(_terms(f"{c.file} {c.context} {c.text}"))
     return len(q_terms & slot_terms) / len(q_terms)
 
 

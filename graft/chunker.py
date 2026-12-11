@@ -30,6 +30,10 @@ class _LineHTMLTextExtractor(HTMLParser):
         self._skip_depth = 0
         self._cur_parts: list[str] = []
         self._cur_line: int | None = None
+        self._in_title = False
+        self._in_h1 = False
+        self._title_parts: list[str] = []
+        self._h1_parts: list[str] = []
         self.lines: list[tuple[int, str]] = []
 
     def _flush(self) -> None:
@@ -44,8 +48,13 @@ class _LineHTMLTextExtractor(HTMLParser):
         if t in _HTML_SKIP_TAGS:
             self._skip_depth += 1
             return
-        if self._skip_depth == 0 and t in _HTML_BLOCK_TAGS:
-            self._flush()
+        if self._skip_depth == 0:
+            if t == "title":
+                self._in_title = True
+            elif t == "h1" and not self._h1_parts:
+                self._in_h1 = True
+            if t in _HTML_BLOCK_TAGS:
+                self._flush()
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -54,6 +63,10 @@ class _LineHTMLTextExtractor(HTMLParser):
             return
         if self._skip_depth > 0:
             return
+        if t == "title":
+            self._in_title = False
+        elif t == "h1":
+            self._in_h1 = False
         if t in _HTML_PAIR_SEP_TAGS and self._cur_parts:
             self._cur_parts.append(":")
         elif t in _HTML_BLOCK_TAGS or t in _HTML_END_ONLY_BLOCK_TAGS:
@@ -65,9 +78,19 @@ class _LineHTMLTextExtractor(HTMLParser):
         cleaned = " ".join(data.split())
         if not cleaned:
             return
+        if self._in_title:
+            self._title_parts.append(cleaned)
+        if self._in_h1:
+            self._h1_parts.append(cleaned)
         if self._cur_line is None:
             self._cur_line = self.getpos()[0]
         self._cur_parts.append(cleaned)
+
+    def doc_context(self) -> str:
+        h1 = " ".join(" ".join(self._h1_parts).split()).strip()
+        if h1:
+            return h1
+        return " ".join(" ".join(self._title_parts).split()).strip()
 
     def finish(self) -> list[tuple[int, str]]:
         self._flush()
@@ -88,6 +111,7 @@ def chunk_html(
     extracted = parser.finish()
     if not extracted:
         return []
+    doc_ctx = parser.doc_context()
     chunks: list[Chunk] = []
     n = len(extracted)
     i = 0
@@ -102,6 +126,7 @@ def chunk_html(
                     line_start=window[0][0],
                     line_end=window[-1][0],
                     text=body,
+                    context=doc_ctx,
                 )
             )
         if end == n:
@@ -116,11 +141,17 @@ class Chunk:
     line_start: int
     line_end: int
     text: str
+    context: str = ""
 
     def format_ref(self) -> str:
         if self.line_start == self.line_end:
             return f"[{self.file}:{self.line_start}]"
         return f"[{self.file}:{self.line_start}-{self.line_end}]"
+
+    def format_scoped_text(self) -> str:
+        if self.context:
+            return f"{self.context}\n{self.text}"
+        return self.text
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +166,39 @@ def _terms(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
+_MD_HEADING_RE = re.compile(r"^(#{1,3})\s+(.+?)\s*$")
+_PY_SCOPE_RE = re.compile(r"^((?:async\s+)?def\s+\w+|class\s+\w+)[^\n]*")
+
+
+def _line_scopes(file: str, raw_lines: list[str]) -> list[str]:
+    """Track nearest structural heading/scope per line for Markdown and Python files."""
+    lower = file.lower()
+    if lower.endswith((".md", ".mdx")):
+        stack: dict[int, str] = {}
+        out: list[str] = []
+        for line in raw_lines:
+            m = _MD_HEADING_RE.match(line.strip())
+            if m:
+                lvl = len(m.group(1))
+                stack[lvl] = m.group(2)
+                for k in list(stack):
+                    if k > lvl:
+                        del stack[k]
+            out.append(" > ".join(stack[k] for k in sorted(stack)))
+        return out
+    if lower.endswith(".py"):
+        cur = ""
+        out = []
+        for line in raw_lines:
+            if line and not line[0].isspace():
+                m = _PY_SCOPE_RE.match(line.strip())
+                if m:
+                    cur = m.group(0).rstrip(":")
+            out.append(cur)
+        return out
+    return [""] * len(raw_lines)
+
+
 def chunk_file(
     file: str,
     content: str,
@@ -147,6 +211,7 @@ def chunk_file(
     raw_lines = content.splitlines()
     if not raw_lines:
         return []
+    scopes = _line_scopes(file, raw_lines)
     chunks: list[Chunk] = []
     n = len(raw_lines)
     i = 0
@@ -154,7 +219,15 @@ def chunk_file(
         end = min(i + lines_per_chunk, n)
         body = "\n".join(raw_lines[i:end]).strip()
         if body:
-            chunks.append(Chunk(file=file, line_start=i + 1, line_end=end, text=body))
+            chunks.append(
+                Chunk(
+                    file=file,
+                    line_start=i + 1,
+                    line_end=end,
+                    text=body,
+                    context=scopes[i],
+                )
+            )
         if end == n:
             break
         i += stride
@@ -215,7 +288,7 @@ def build_chunk_index(chunks: Sequence[Chunk]) -> ChunkIndex:
     raw_postings: dict[str, list[tuple[int, int]]] = defaultdict(list)
 
     for idx, chunk in enumerate(chunks):
-        tokens = _terms(f"{chunk.file} {chunk.text}")
+        tokens = _terms(f"{chunk.file} {chunk.context} {chunk.text}")
         doc_lens.append(len(tokens))
         for term, tf in Counter(tokens).items():
             raw_postings[term].append((idx, tf))

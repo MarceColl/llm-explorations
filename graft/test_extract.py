@@ -165,6 +165,19 @@ class TestExtractParsers(unittest.TestCase):
         self.assertEqual(parse_value("[house.html:11] $245/mo", ("[house.html:11]",), "int"), (245, "ok"))
         self.assertEqual(parse_value("[house.html:9] 4-bedroom", ("[house.html:9]",), "int"), (4, "ok"))
 
+    def test_structural_scope_breadcrumbs(self) -> None:
+        html = "<html><head><title>Site</title></head><body><h1>742 Maple Crest Dr</h1><p>Price: $685,000</p></body></html>"
+        h_chunks = chunk_file("austin.html", html, lines_per_chunk=1, stride=1)
+        self.assertTrue(all(c.context == "742 Maple Crest Dr" for c in h_chunks))
+
+        md = "# Billing\n\n## Stripe Limits\n\nRate limit is 120/s.\n"
+        m_chunks = chunk_file("README.md", md, lines_per_chunk=2, stride=2)
+        self.assertEqual(m_chunks[-1].context, "Billing > Stripe Limits")
+
+        py = "class LimitingStateMachine:\n    def check(self):\n        return True\n"
+        p_chunks = chunk_file("state.py", py, lines_per_chunk=2, stride=2)
+        self.assertEqual(p_chunks[-1].context, "class LimitingStateMachine")
+
 
 if __name__ == "__main__":
     unittest.main()
