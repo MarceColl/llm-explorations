@@ -10,6 +10,14 @@ import tantivy
 from graft.chunker import Chunk
 
 _QUERY_CLEAN_RE = re.compile(r"[^\w\s-]+")
+_STOPWORDS = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for",
+        "from", "has", "have", "how", "in", "is", "it", "of", "on", "or", "per",
+        "that", "the", "this", "to", "was", "were", "what", "when", "where",
+        "which", "who", "why", "with",
+    }
+)
 
 
 def _build_schema() -> tantivy.Schema:
@@ -81,8 +89,10 @@ class TantivyChunkIndex:
         cleaned = " ".join(_QUERY_CLEAN_RE.sub(" ", query).split())
         if not cleaned or k <= 0:
             return ()
+        terms = [t for t in cleaned.split() if t.lower() not in _STOPWORDS]
+        search_str = " ".join(terms) if terms else cleaned
         parsed, _ = self._index.parse_query_lenient(
-            cleaned,
+            search_str,
             ["context", "text"],
             {"context": context_boost, "text": 1.0},
         )
