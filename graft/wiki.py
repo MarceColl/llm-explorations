@@ -19,11 +19,11 @@ WIKI_SHARD_URL = "https://huggingface.co/api/datasets/wikimedia/wikipedia/parque
 _SLUG_RE = re.compile(r"[^\w.-]+")
 
 
-def _article_chunks(title: str, text: str, *, max_paras: int = 30, paras_per_chunk: int = 2) -> list[Chunk]:
+def _article_chunks(title: str, text: str, *, paras_per_chunk: int = 2) -> list[Chunk]:
     """Split a Wikipedia article into clean paragraph chunks with title scope breadcrumb."""
     slug = _SLUG_RE.sub("_", title.strip()).strip("_")[:64] or "article"
     fname = f"{slug}.wiki"
-    paras = [p.strip() for p in text.split("\n\n") if len(p.strip()) >= 30][:max_paras]
+    paras = [p.strip() for p in text.split("\n\n") if len(p.strip()) >= 30]
     if not paras:
         return []
     out: list[Chunk] = []
