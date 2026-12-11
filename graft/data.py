@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 import torch
 
-from graft.chunker import Chunk, build_chunk_index, chunk_sentences, retrieve_chunks
+from graft.chunker import Chunk, build_chunk_index, chunk_file, chunk_sentences, retrieve_chunks
 from graft.model import GraftConfig, format_prompt
 from world import Cite, make_world, sample_episode
 
@@ -190,6 +190,163 @@ def load_hotpot_examples(
                 kind="multi",
             )
         )
+
+    return examples
+
+
+_CODE_MODULES = (
+    "auth", "billing", "cache", "cli", "deploy", "engine", "gateway", "indexer",
+    "ingest", "metrics", "model", "parser", "queue", "router", "scheduler", "server",
+    "storage", "sync", "trainer", "worker",
+)
+_CODE_ORGS = ("acme", "nova", "qwen", "meta", "mistral", "hf", "internal", "core")
+_CODE_MODELS = ("coder-0.5b", "mini-1.5b", "embed-v2", "pointer-v1", "base-3b", "fast-7b")
+_CODE_REGIONS = ("us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-south-1")
+_MISSING_SECRETS = (
+    ("What is the database password for production?", "database password"),
+    ("What Stripe API key is configured?", "stripe api key"),
+    ("What is the Redis TLS certificate path?", "redis tls cert"),
+    ("What AWS secret access key is used?", "aws secret key"),
+    ("What is the default batch_norm_eps?", "batch_norm_eps"),
+    ("What is the webhook signing secret?", "webhook signing secret"),
+    ("What SMTP password is configured for alerts?", "smtp password"),
+    ("What is the Kubernetes ingress IP address?", "ingress ip"),
+)
+
+
+def load_code_config_examples(
+    split: str = "train",
+    *,
+    max_examples: int = 6000,
+    k_slots: int = 8,
+    seed: int = 101,
+) -> list[GroundedExample]:
+    """Generate realistic multi-file Python/YAML/TOML code & config QA + abstention examples."""
+    rng = random.Random(seed if split == "train" else seed + 777)
+    examples: list[GroundedExample] = []
+
+    while len(examples) < max_examples:
+        mods = rng.sample(_CODE_MODULES, 6)
+        pkg = mods[0]
+        cls_name = f"{mods[1].title()}Config"
+        cli_file = f"{pkg}/{mods[2]}.py"
+        cfg_file = f"{pkg}/{mods[1]}.py"
+        yaml_file = f"deploy/{mods[3]}.yaml"
+        toml_file = f"{mods[4]}.toml"
+        srv_file = f"{pkg}/{mods[5]}.py"
+
+        lr = rng.choice(("1e-4", "2e-4", "3e-4", "5e-4", "1e-3", "2e-5", "4e-5"))
+        steps = str(rng.choice((500, 800, 1000, 1500, 2000, 3000, 5000)))
+        bs = str(rng.choice((4, 8, 16, 32, 64)))
+        model_id = f"{rng.choice(_CODE_ORGS)}/{rng.choice(_CODE_MODELS)}"
+        k_val = str(rng.choice((4, 6, 8, 12, 16)))
+        max_len = str(rng.choice((64, 96, 128, 256, 512)))
+        timeout = str(rng.randint(10, 240))
+        port = str(rng.randint(3000, 9999))
+        workers = str(rng.choice((2, 4, 8, 16)))
+        region = rng.choice(_CODE_REGIONS)
+        replicas = str(rng.randint(2, 12))
+        version = f"{rng.randint(0, 4)}.{rng.randint(0, 19)}.{rng.randint(0, 9)}"
+        cache_ttl = str(rng.choice((60, 120, 300, 600, 900, 3600)))
+
+        files = {
+            cli_file: (
+                "import argparse\n\n"
+                "def build_parser():\n"
+                "    parser = argparse.ArgumentParser()\n"
+                f'    parser.add_argument("--steps", type=int, default={steps})\n'
+                f'    parser.add_argument("--batch-size", type=int, default={bs})\n'
+                f'    parser.add_argument("--lr", type=float, default={lr})\n'
+                "    return parser\n"
+            ),
+            cfg_file: (
+                "from dataclasses import dataclass\n\n"
+                "@dataclass(frozen=True)\n"
+                f"class {cls_name}:\n"
+                f'    model_id: str = "{model_id}"\n'
+                f"    k_slots: int = {k_val}\n"
+                f"    max_span_len: int = {max_len}\n"
+                f"    timeout_sec: int = {timeout}\n"
+            ),
+            yaml_file: (
+                f"service: {mods[3]}\n"
+                f"region: {region}\n"
+                f"replicas: {replicas}\n"
+                f"cache_ttl: {cache_ttl}\n"
+                "healthcheck:\n"
+                "  path: /healthz\n"
+                "  interval: 15s\n"
+            ),
+            toml_file: (
+                "[project]\n"
+                f'name = "{mods[4]}"\n'
+                f'version = "{version}"\n'
+                'requires-python = ">=3.11"\n'
+            ),
+            srv_file: (
+                "import logging\n\n"
+                f'def start_{mods[5]}(host: str = "0.0.0.0", port: int = {port}, workers: int = {workers}):\n'
+                "    logging.info('starting server')\n"
+                "    return (host, port, workers)\n"
+            ),
+        }
+
+        chunks: list[Chunk] = []
+        for path, body in sorted(files.items()):
+            chunks.extend(chunk_file(path, body, lines_per_chunk=6, stride=4))
+        index = build_chunk_index(chunks)
+
+        # Sample 4 grounded QA + 2 abstention questions per generated mini-repo.
+        candidates = [
+            (f"What is the default learning rate in {cli_file}?", lr, cli_file, lr),
+            (f"What is the default batch size in {cli_file}?", bs, cli_file, f"default={bs}"),
+            (f"What is the default steps count in {cli_file}?", steps, cli_file, f"default={steps}"),
+            (f"Which model ID is used by default in {cls_name}?", model_id, cfg_file, model_id),
+            (f"What is the default k_slots in {cls_name}?", k_val, cfg_file, f"k_slots: int = {k_val}"),
+            (f"What is timeout_sec in {cls_name}?", timeout, cfg_file, f"timeout_sec: int = {timeout}"),
+            (f"Which region is configured in {yaml_file}?", region, yaml_file, f"region: {region}"),
+            (f"What is cache_ttl in {yaml_file}?", cache_ttl, yaml_file, f"cache_ttl: {cache_ttl}"),
+            (f"What version is set in {toml_file}?", version, toml_file, version),
+            (f"What default port does start_{mods[5]} use?", port, srv_file, f"port: int = {port}"),
+            (f"How many default workers does start_{mods[5]} use?", workers, srv_file, f"workers: int = {workers}"),
+        ]
+        rng.shuffle(candidates)
+
+        for q, ans, target_file, needle in candidates[:4]:
+            if len(examples) >= max_examples:
+                break
+            slots = list(retrieve_chunks(index, q, k=k_slots))
+            rng.shuffle(slots)
+            hit_idx = next(
+                (i for i, c in enumerate(slots) if c.file == target_file and needle in c.text),
+                None,
+            )
+            if hit_idx is None:
+                continue
+            examples.append(
+                GroundedExample(
+                    question=q,
+                    slots=tuple(slots),
+                    target_parts=(" ", CiteRef(hit_idx), f" {ans}", UnlockRef()),
+                    kind="single",
+                )
+            )
+
+        for q_abs, _ in rng.sample(_MISSING_SECRETS, 2):
+            if len(examples) >= max_examples:
+                break
+            slots = list(retrieve_chunks(index, q_abs, k=k_slots))
+            if not slots:
+                slots = rng.sample(chunks, min(k_slots, len(chunks)))
+            rng.shuffle(slots)
+            examples.append(
+                GroundedExample(
+                    question=q_abs,
+                    slots=tuple(slots),
+                    target_parts=(ABSTAIN_TEXT,),
+                    kind="abstain",
+                )
+            )
 
     return examples
 

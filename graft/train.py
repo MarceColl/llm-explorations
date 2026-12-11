@@ -15,6 +15,7 @@ from graft.data import (
     CiteRef,
     GroundedExample,
     collate_examples,
+    load_code_config_examples,
     load_hotpot_examples,
     load_squad_v2_examples,
     load_synthetic_examples,
@@ -88,8 +89,9 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--lr", type=float, default=2e-4)
-    parser.add_argument("--squad-max", type=int, default=16000)
-    parser.add_argument("--hotpot-max", type=int, default=10000)
+    parser.add_argument("--squad-max", type=int, default=12000)
+    parser.add_argument("--hotpot-max", type=int, default=8000)
+    parser.add_argument("--code-max", type=int, default=6000)
     parser.add_argument("--eval-every", type=int, default=400)
     parser.add_argument("--save", type=str, default="qwen_pointer_adapter.safetensors")
     parser.add_argument("--resume", type=str, default=None, help="Resume adapter weights from safetensors")
@@ -122,14 +124,16 @@ def main() -> None:
         train_data = load_synthetic_examples("train", max_examples=512, k_slots=cfg.k_slots)
         val_data = load_synthetic_examples("eval", max_examples=40, k_slots=cfg.k_slots, seed=999)
     else:
-        print("Loading SQuAD v2 + HotpotQA...")
+        print("Loading SQuAD v2 + HotpotQA + Code/Config QA...")
         train_data = (
             load_squad_v2_examples("train", max_examples=args.squad_max, k_slots=cfg.k_slots)
             + load_hotpot_examples("train", max_examples=args.hotpot_max, k_slots=cfg.k_slots)
+            + load_code_config_examples("train", max_examples=args.code_max, k_slots=cfg.k_slots)
         )
         val_data = (
-            load_squad_v2_examples("validation", max_examples=60, k_slots=cfg.k_slots, seed=999)
-            + load_hotpot_examples("validation", max_examples=40, k_slots=cfg.k_slots, seed=999)
+            load_squad_v2_examples("validation", max_examples=40, k_slots=cfg.k_slots, seed=999)
+            + load_hotpot_examples("validation", max_examples=30, k_slots=cfg.k_slots, seed=999)
+            + load_code_config_examples("validation", max_examples=30, k_slots=cfg.k_slots, seed=999)
         )
         random.Random(999).shuffle(val_data)
 
@@ -168,13 +172,13 @@ def main() -> None:
             mask, s_ids, s_mask = mask.to(device), s_ids.to(device), s_mask.to(device)
 
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = model(x, xv, s_ids, s_mask)
-                ce = F.cross_entropy(
-                    logits.float().reshape(-1, logits.shape[-1]),
+                log_probs = model(x, xv, s_ids, s_mask)
+                nll = F.nll_loss(
+                    log_probs.reshape(-1, log_probs.shape[-1]),
                     y.reshape(-1),
                     reduction="none",
                 ).view_as(y)
-                loss = (ce * mask).sum() / mask.sum().clamp(min=1.0)
+                loss = (nll * mask).sum() / mask.sum().clamp(min=1.0)
                 scaled = loss / args.grad_accum
 
             scaled.backward()
