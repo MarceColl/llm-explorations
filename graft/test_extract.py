@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+import json
+import unittest
+
+from graft.chunker import Chunk, build_chunk_index, retrieve_scored_chunks
+from graft.extract import (
+    ExtractionResult,
+    FieldExtraction,
+    FieldSpec,
+    compute_term_coverage,
+    parse_value,
+    schema_from_raw,
+    strip_citations,
+)
+
+
+class TestExtractParsers(unittest.TestCase):
+    def test_strip_citations(self) -> None:
+        raw = "[README.md:289-294] 120 requests per second"
+        self.assertEqual(strip_citations(raw, ("[README.md:289-294]",)), "120 requests per second")
+
+    def test_not_found_and_no_citations(self) -> None:
+        self.assertEqual(parse_value("Not found in the provided files.", (), "str"), (None, "not_found"))
+        self.assertEqual(parse_value("[a.py:1] Not found in the provided files.", ("[a.py:1]",), "int", default=-1), (-1, "not_found"))
+        self.assertEqual(parse_value("120", (), "int"), (None, "not_found"))
+
+    def test_int_parsing(self) -> None:
+        c = ("[README.md:1]",)
+        self.assertEqual(parse_value("[README.md:1] 120", c, "int"), (120, "ok"))
+        self.assertEqual(parse_value("[README.md:1] 3 per second", c, "int"), (3, "ok"))
+        self.assertEqual(parse_value("[README.md:1] 1,200 req/s", c, "int"), (1200, "ok"))
+        self.assertEqual(parse_value("[README.md:1] 120/s", c, "int"), (120, "ok"))
+        self.assertEqual(parse_value("[README.md:1] 30s", c, "int"), (30, "ok"))
+        self.assertEqual(parse_value("[README.md:1] 100ms", c, "int"), (100, "ok"))
+        self.assertEqual(parse_value("[README.md:1] -5", c, "int"), (-5, "ok"))
+        # Refuse silent float truncation or identifier digit extraction
+        self.assertEqual(parse_value("[README.md:1] 3.5 seconds", c, "int"), (None, "parse_error"))
+        self.assertEqual(parse_value("[README.md:1] step-2b", c, "int"), (None, "parse_error"))
+        self.assertEqual(parse_value("[README.md:1] v2", c, "int"), (None, "parse_error"))
+
+    def test_float_parsing(self) -> None:
+        c = ("[cfg.py:1]",)
+        self.assertEqual(parse_value("[cfg.py:1] 3.5 seconds", c, "float"), (3.5, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] 1,024.25MB", c, "float"), (1024.25, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] none", c, "float"), (None, "parse_error"))
+
+    def test_bool_parsing(self) -> None:
+        c = ("[cfg.py:1]",)
+        self.assertEqual(parse_value("[cfg.py:1] true", c, "bool"), (True, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] enabled", c, "bool"), (True, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] False", c, "bool"), (False, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] disabled", c, "bool"), (False, "ok"))
+        self.assertEqual(parse_value("[cfg.py:1] enabled or disabled", c, "bool"), (None, "parse_error"))
+
+    def test_list_parsing(self) -> None:
+        c = ("[a.py:1-5]",)
+        self.assertEqual(
+            parse_value("[a.py:1-5] `alpha`, `beta`, and `alpha`.", c, "list[str]"),
+            (["alpha", "beta"], "ok"),
+        )
+
+    def test_schema_and_result(self) -> None:
+        schema = schema_from_raw(
+            {
+                "fields": [
+                    {"name": "rate_limit", "query": "stripe rate limit", "type": "int", "required": True},
+                    {"name": "optional_note", "query": "note", "type": "str", "default": "n/a"},
+                ]
+            }
+        )
+        self.assertEqual(len(schema), 2)
+        with self.assertRaises(ValueError):
+            FieldSpec(name="bad", query="q", type="dict")  # type: ignore[arg-type]
+
+        res = ExtractionResult(
+            fields=(
+                FieldExtraction("rate_limit", 120, "[README.md:1] 120", ("[README.md:1]",), "ok", 8.2, 1.0, 4.1, 310.0, 22),
+                FieldExtraction("optional_note", "n/a", "", (), "not_found", 0.0, 0.0, 1.0, 0.0, 0),
+            ),
+            corpus_files=10,
+            corpus_bytes=4096,
+        )
+        self.assertEqual(res.failures(schema), ())
+        parsed = json.loads(res.to_json(include_provenance=True))
+        self.assertEqual(parsed["data"], {"rate_limit": 120, "optional_note": "n/a"})
+        self.assertEqual(parsed["provenance"]["rate_limit"]["citations"], ["[README.md:1]"])
+
+    def test_scored_retrieval(self) -> None:
+        idx = build_chunk_index(
+            [
+                Chunk("README.md", 1, 2, "Stripe rate limit is 120 per second"),
+                Chunk("other.py", 1, 2, "def unrelated(): pass"),
+            ]
+        )
+        hits = retrieve_scored_chunks(idx, "stripe rate limit", k=2)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0][0].file, "README.md")
+        self.assertGreater(hits[0][1], 0.0)
+        self.assertEqual(retrieve_scored_chunks(idx, "zzzz_nonexistent_token", k=2), ())
+
+    def test_term_coverage(self) -> None:
+        slots = (Chunk("README.md", 1, 2, "Stripe rate limit is 120 per second"),)
+        self.assertEqual(compute_term_coverage("What is the stripe rate limit?", slots), 1.0)
+        self.assertAlmostEqual(compute_term_coverage("What is the mars colony tax rate?", slots), 0.25)
+        self.assertEqual(compute_term_coverage("Who is sexy?", slots), 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

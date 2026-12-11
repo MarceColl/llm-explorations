@@ -122,14 +122,14 @@ def build_chunk_index(chunks: Sequence[Chunk]) -> ChunkIndex:
     )
 
 
-def retrieve_chunks(
+def retrieve_scored_chunks(
     index: ChunkIndex,
     query: str,
     k: int = 8,
     *,
     k1: float = 1.5,
     b: float = 0.75,
-) -> tuple[Chunk, ...]:
+) -> tuple[tuple[Chunk, float], ...]:
     n_docs = len(index.chunks)
     if n_docs == 0 or k <= 0:
         return ()
@@ -149,4 +149,15 @@ def retrieve_chunks(
             scores[doc_id] += idf * (tf * (k1 + 1.0)) / denom
 
     top_ids = heapq.nlargest(k, scores, key=scores.__getitem__)
-    return tuple(index.chunks[i] for i in top_ids)
+    return tuple((index.chunks[i], scores[i]) for i in top_ids)
+
+
+def retrieve_chunks(
+    index: ChunkIndex,
+    query: str,
+    k: int = 8,
+    *,
+    k1: float = 1.5,
+    b: float = 0.75,
+) -> tuple[Chunk, ...]:
+    return tuple(chunk for chunk, _ in retrieve_scored_chunks(index, query, k=k, k1=k1, b=b))

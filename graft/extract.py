@@ -1,0 +1,376 @@
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Sequence
+
+from graft.chunker import Chunk, ChunkIndex, _terms, build_chunk_index, load_directory_chunks, retrieve_scored_chunks
+
+if TYPE_CHECKING:
+    from graft.model import QwenPointerLM
+
+FieldType = Literal["str", "int", "float", "bool", "list[str]"]
+ExtractionStatus = Literal["ok", "not_found", "parse_error"]
+
+_VALID_TYPES: frozenset[str] = frozenset({"str", "int", "float", "bool", "list[str]"})
+_CITE_TAG_RE = re.compile(r"\[[^\[\]\s]+:\d+(?:-\d+)?\]")
+_INT_RE = re.compile(
+    r"(?<![a-zA-Z0-9_.-])(-?\d+(?:,\d{3})*)(?!\.\d)(?:(?=[/\s,;:.)%]|$)|(?=(?:ms|s|rps|kb|mb|gb|tb)\b))",
+    re.IGNORECASE,
+)
+_FLOAT_RE = re.compile(
+    r"(?<![a-zA-Z0-9_.-])(-?\d+(?:,\d{3})*(?:\.\d+)?)(?:(?=[/\s,;:.)%]|$)|(?=(?:ms|s|rps|kb|mb|gb|tb)\b))",
+    re.IGNORECASE,
+)
+_LIST_SPLIT_RE = re.compile(r"(?:\s*(?:,|;|\band\b)\s*|\n+\s*(?:[-*•]\s*)?)")
+_TRUTHY: frozenset[str] = frozenset({"true", "yes", "enabled", "on", "1"})
+_FALSY: frozenset[str] = frozenset({"false", "no", "disabled", "off", "0"})
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for", "from",
+        "has", "have", "how", "in", "is", "it", "of", "on", "or", "per", "that",
+        "the", "this", "to", "what", "when", "where", "which", "who", "why", "with",
+    }
+)
+
+
+def compute_term_coverage(query: str, slots: Sequence[Chunk]) -> float:
+    """Fraction of non-stopword query terms that appear in at least one retrieved slot."""
+    q_terms = {t for t in _terms(query) if len(t) > 1 and t not in _STOPWORDS}
+    if not q_terms:
+        return 1.0 if slots else 0.0
+    slot_terms: set[str] = set()
+    for c in slots:
+        slot_terms.update(_terms(f"{c.file} {c.text}"))
+    return len(q_terms & slot_terms) / len(q_terms)
+
+
+@dataclass(frozen=True, slots=True)
+class FieldSpec:
+    name: str
+    query: str
+    type: FieldType = "str"
+    required: bool = False
+    default: Any = None
+    min_score: float = 0.0
+    min_coverage: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.name.strip():
+            raise ValueError("FieldSpec.name must be non-empty")
+        if not self.query.strip():
+            raise ValueError(f"FieldSpec({self.name!r}).query must be non-empty")
+        if self.type not in _VALID_TYPES:
+            raise ValueError(f"Unsupported field type {self.type!r}; expected one of {sorted(_VALID_TYPES)}")
+
+
+@dataclass(frozen=True, slots=True)
+class FieldExtraction:
+    name: str
+    value: Any
+    raw_text: str
+    citations: tuple[str, ...]
+    status: ExtractionStatus
+    bm25_score: float
+    term_coverage: float
+    read_ms: float
+    gen_ms: float
+    ctx_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionResult:
+    fields: tuple[FieldExtraction, ...]
+    corpus_files: int = 0
+    corpus_bytes: int = 0
+
+    @property
+    def data(self) -> dict[str, Any]:
+        return {f.name: f.value for f in self.fields}
+
+    def failures(self, schema: Sequence[FieldSpec]) -> tuple[str, ...]:
+        required_map = {s.name: s.required for s in schema}
+        bad: list[str] = []
+        for f in self.fields:
+            if f.status == "parse_error":
+                bad.append(f"{f.name}: parse_error ({f.raw_text!r})")
+            elif f.status == "not_found" and required_map.get(f.name, False):
+                bad.append(f"{f.name}: required field not_found")
+        return tuple(bad)
+
+    def to_dict(self, *, include_provenance: bool = True) -> dict[str, Any]:
+        if not include_provenance:
+            return self.data
+        return {
+            "data": self.data,
+            "provenance": {
+                f.name: {
+                    "status": f.status,
+                    "citations": list(f.citations),
+                    "raw": f.raw_text,
+                    "bm25_score": round(f.bm25_score, 3),
+                    "term_coverage": round(f.term_coverage, 3),
+                    "read_ms": round(f.read_ms, 2),
+                    "gen_ms": round(f.gen_ms, 1),
+                    "ctx_tokens": f.ctx_tokens,
+                }
+                for f in self.fields
+            },
+            "stats": {
+                "corpus_files": self.corpus_files,
+                "corpus_bytes": self.corpus_bytes,
+                "total_read_ms": round(sum(f.read_ms for f in self.fields), 2),
+                "total_gen_ms": round(sum(f.gen_ms for f in self.fields), 1),
+                "total_ctx_tokens": sum(f.ctx_tokens for f in self.fields),
+            },
+        }
+
+    def to_json(self, *, include_provenance: bool = True, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(include_provenance=include_provenance), indent=indent)
+
+
+def strip_citations(raw_text: str, citations: Sequence[str] = ()) -> str:
+    cleaned = raw_text
+    for cite in citations:
+        cleaned = cleaned.replace(cite, " ")
+    cleaned = _CITE_TAG_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def parse_value(
+    raw_text: str,
+    citations: Sequence[str],
+    field_type: FieldType,
+    *,
+    default: Any = None,
+) -> tuple[Any, ExtractionStatus]:
+    """Deterministically parse a grounded model output into the requested typed value."""
+    cleaned = strip_citations(raw_text, citations)
+    if not citations or not cleaned or cleaned.lower().startswith("not found"):
+        return default, "not_found"
+
+    if field_type == "str":
+        return cleaned.strip("`\"' "), "ok"
+
+    if field_type == "int":
+        m = _INT_RE.search(cleaned)
+        if not m:
+            return default, "parse_error"
+        return int(m.group(1).replace(",", "")), "ok"
+
+    if field_type == "float":
+        m = _FLOAT_RE.search(cleaned)
+        if not m:
+            return default, "parse_error"
+        return float(m.group(1).replace(",", "")), "ok"
+
+    if field_type == "bool":
+        tokens = re.findall(r"[a-z0-9]+", cleaned.lower())
+        has_true = any(t in _TRUTHY for t in tokens)
+        has_false = any(t in _FALSY for t in tokens)
+        if has_true and not has_false:
+            return True, "ok"
+        if has_false and not has_true:
+            return False, "ok"
+        return default, "parse_error"
+
+    if field_type == "list[str]":
+        parts = _LIST_SPLIT_RE.split(cleaned)
+        items: list[str] = []
+        seen: set[str] = set()
+        for part in parts:
+            item = part.strip(" \t\r\n`\"'•-*.")
+            if item and item not in seen:
+                seen.add(item)
+                items.append(item)
+        if not items:
+            return default, "parse_error"
+        return items, "ok"
+
+    raise ValueError(f"Unsupported field type: {field_type!r}")
+
+
+def schema_from_raw(raw: Any) -> tuple[FieldSpec, ...]:
+    items = raw["fields"] if isinstance(raw, dict) and "fields" in raw else raw
+    if not isinstance(items, list) or not items:
+        raise ValueError("Schema must be a non-empty list of fields or {'fields': [...]}")
+    return tuple(
+        FieldSpec(
+            name=item["name"],
+            query=item["query"],
+            type=item.get("type", "str"),
+            required=bool(item.get("required", False)),
+            default=item.get("default"),
+            min_score=float(item.get("min_score", 0.0)),
+            min_coverage=float(item.get("min_coverage", 0.0)),
+        )
+        for item in items
+    )
+
+
+def load_schema(path: Path) -> tuple[FieldSpec, ...]:
+    return schema_from_raw(json.loads(path.read_text(encoding="utf-8")))
+
+
+def extract(
+    model: QwenPointerLM,
+    tokenizer,
+    index: ChunkIndex,
+    schema: Sequence[FieldSpec],
+    *,
+    max_new_tokens: int = 64,
+    min_score: float = 0.0,
+    min_coverage: float = 0.0,
+    corpus_files: int = 0,
+    corpus_bytes: int = 0,
+) -> ExtractionResult:
+    """Run deterministic typed extraction: each field query -> BM25 -> pointer-locked decode -> parser."""
+    from graft.model import generate_graft
+
+    results: list[FieldExtraction] = []
+
+    for spec in schema:
+        t0 = time.perf_counter()
+        scored = retrieve_scored_chunks(index, spec.query, k=model.cfg.k_slots)
+        read_ms = (time.perf_counter() - t0) * 1000
+        slots = tuple(chunk for chunk, _ in scored)
+        top_score = scored[0][1] if scored else 0.0
+        coverage = compute_term_coverage(spec.query, slots)
+        score_floor = max(min_score, spec.min_score)
+        cov_floor = max(min_coverage, spec.min_coverage)
+
+        if not scored or top_score < score_floor or coverage < cov_floor:
+            results.append(
+                FieldExtraction(
+                    name=spec.name,
+                    value=spec.default,
+                    raw_text="",
+                    citations=(),
+                    status="not_found",
+                    bm25_score=top_score,
+                    term_coverage=coverage,
+                    read_ms=read_ms,
+                    gen_ms=0.0,
+                    ctx_tokens=0,
+                )
+            )
+            continue
+
+        t0 = time.perf_counter()
+        ans, _ = generate_graft(
+            model,
+            tokenizer,
+            index,
+            spec.query,
+            max_new_tokens=max_new_tokens,
+            slots_override=slots,
+        )
+        gen_ms = (time.perf_counter() - t0) * 1000
+        value, status = parse_value(ans.text, ans.citations, spec.type, default=spec.default)
+        results.append(
+            FieldExtraction(
+                name=spec.name,
+                value=value,
+                raw_text=ans.text,
+                citations=ans.citations,
+                status=status,
+                bm25_score=top_score,
+                term_coverage=coverage,
+                read_ms=read_ms,
+                gen_ms=gen_ms,
+                ctx_tokens=ans.prompt_tokens + ans.generated_tokens,
+            )
+        )
+
+    return ExtractionResult(
+        fields=tuple(results),
+        corpus_files=corpus_files,
+        corpus_bytes=corpus_bytes,
+    )
+
+
+def _pick_device():
+    import torch
+
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def main() -> None:
+    import torch
+    from transformers import AutoTokenizer
+
+    from graft.model import GraftConfig, QwenPointerLM, config_from_adapter
+
+    parser = argparse.ArgumentParser(description="Deterministic typed JSON extraction via QwenPointerLM")
+    parser.add_argument("--dir", type=Path, required=True, help="Folder of code/markdown/text files")
+    parser.add_argument("--schema", type=Path, required=True, help="JSON schema file defining typed field queries")
+    parser.add_argument("--adapter", type=Path, default=Path("qwen_pointer_adapter.safetensors"))
+    parser.add_argument("--model-id", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
+    parser.add_argument("--lines-per-chunk", type=int, default=8)
+    parser.add_argument("--stride", type=int, default=6)
+    parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument("--min-score", type=float, default=0.0, help="Global minimum BM25 score to attempt extraction")
+    parser.add_argument(
+        "--min-coverage",
+        type=float,
+        default=0.0,
+        help="Global minimum fraction of query content terms required in retrieved slots (0.0-1.0)",
+    )
+    parser.add_argument("--data-only", action="store_true", help="Emit only the typed JSON data object")
+    parser.add_argument("--strict", action="store_true", help="Exit with code 1 if any required/parse check fails")
+    args = parser.parse_args()
+
+    schema = load_schema(args.schema)
+    device = _pick_device()
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    print(f"Loading {args.model_id} + {args.adapter} on {device}...", file=sys.stderr)
+
+    cfg = config_from_adapter(args.adapter, GraftConfig(model_id=args.model_id))
+    tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
+    model = QwenPointerLM(cfg).to(device=device, dtype=dtype)
+    model.load_adapter(args.adapter)
+    model.eval()
+
+    t0 = time.perf_counter()
+    chunks, n_files, total_bytes = load_directory_chunks(
+        args.dir, lines_per_chunk=args.lines_per_chunk, stride=args.stride
+    )
+    index = build_chunk_index(chunks)
+    print(
+        f"Indexed {n_files} files | {len(index.chunks)} chunks | "
+        f"{total_bytes:,}B in {(time.perf_counter() - t0) * 1000:.1f}ms",
+        file=sys.stderr,
+    )
+
+    result = extract(
+        model,
+        tokenizer,
+        index,
+        schema,
+        max_new_tokens=args.max_new_tokens,
+        min_score=args.min_score,
+        min_coverage=args.min_coverage,
+        corpus_files=n_files,
+        corpus_bytes=total_bytes,
+    )
+    print(result.to_json(include_provenance=not args.data_only))
+
+    if args.strict:
+        failures = result.failures(schema)
+        if failures:
+            for msg in failures:
+                print(f"STRICT FAILURE: {msg}", file=sys.stderr)
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
