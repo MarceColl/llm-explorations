@@ -172,13 +172,13 @@ def main() -> None:
             mask, s_ids, s_mask = mask.to(device), s_ids.to(device), s_mask.to(device)
 
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                log_probs = model(x, xv, s_ids, s_mask)
-                nll = F.nll_loss(
-                    log_probs.reshape(-1, log_probs.shape[-1]),
+                logits = model(x, xv, s_ids, s_mask)
+                ce = F.cross_entropy(
+                    logits.reshape(-1, logits.shape[-1]),
                     y.reshape(-1),
                     reduction="none",
                 ).view_as(y)
-                loss = (nll * mask).sum() / mask.sum().clamp(min=1.0)
+                loss = (ce * mask).sum() / mask.sum().clamp(min=1.0)
                 scaled = loss / args.grad_accum
 
             scaled.backward()
