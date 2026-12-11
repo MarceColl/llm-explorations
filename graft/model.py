@@ -832,7 +832,10 @@ def generate_joint_read(
         return JointReadResult(ans, "not_found", max(located.p_abstain, 0.5), 0.0, located.p_abstain, ()), slots
 
     # Only 1 source answered (or identical answers across sources): clean single-answer win.
-    norm_answers = {" ".join(opt.raw_answer.lower().split()) for _, opt in valid_pairs}
+    norm_answers = {
+        " ".join(re.sub(r"[^\w\s$%.,/-]+", "", opt.raw_answer.lower()).split()).strip(" .,:;")
+        for _, opt in valid_pairs
+    }
     if len(valid_pairs) == 1 or len(norm_answers) == 1:
         _, primary = valid_pairs[0]
         all_opts = tuple(opt for _, opt in valid_pairs)
