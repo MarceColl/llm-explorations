@@ -1,0 +1,410 @@
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+from graft.chunker import Chunk, ChunkIndex, retrieve_chunks
+
+
+@dataclass(frozen=True, slots=True)
+class GraftConfig:
+    model_id: str = "Qwen/Qwen2.5-0.5B-Instruct"
+    k_slots: int = 8
+    max_span_len: int = 96
+    span_layers: int = 2
+    cross_attn_layers: tuple[int, ...] = (3, 7, 11, 15, 19, 23)
+    lora_rank: int = 8
+    lora_alpha: float = 16.0
+
+
+@dataclass(frozen=True, slots=True)
+class GraftAnswer:
+    text: str
+    citations: tuple[str, ...]
+    prompt_tokens: int
+    generated_tokens: int
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        norm = x.float().pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+        return (x.float() * norm).to(x.dtype) * self.weight
+
+
+class LoRALinear(nn.Module):
+    """Dependency-free LoRA wrapper around a frozen Linear layer."""
+
+    def __init__(self, base: nn.Linear, rank: int = 8, alpha: float = 16.0):
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad = False
+        self.scale = alpha / rank
+        self.lora_a = nn.Linear(base.in_features, rank, bias=False)
+        self.lora_b = nn.Linear(rank, base.out_features, bias=False)
+        nn.init.normal_(self.lora_a.weight, std=1.0 / math.sqrt(rank))
+        nn.init.zeros_(self.lora_b.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.base(x) + self.lora_b(self.lora_a(x)) * self.scale
+
+
+class GatedCrossAttention(nn.Module):
+    """Flamingo-style zero-gated cross-attention bolted onto Qwen's residual stream."""
+
+    def __init__(self, d_model: int, head_dim: int = 64):
+        super().__init__()
+        self.n_heads = d_model // head_dim
+        self.head_dim = head_dim
+        self.q_norm = RMSNorm(d_model)
+        self.mem_norm = RMSNorm(d_model)
+        self.wq = nn.Linear(d_model, d_model, bias=False)
+        self.wk = nn.Linear(d_model, d_model, bias=False)
+        self.wv = nn.Linear(d_model, d_model, bias=False)
+        self.wo = nn.Linear(d_model, d_model, bias=False)
+        self.gate = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x: torch.Tensor, mem: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        b, tq, d = x.shape
+        tk = mem.shape[1]
+        q = self.wq(self.q_norm(x)).view(b, tq, self.n_heads, self.head_dim).transpose(1, 2)
+        m = self.mem_norm(mem)
+        k = self.wk(m).view(b, tk, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.wv(m).view(b, tk, self.n_heads, self.head_dim).transpose(1, 2)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        out = self.wo(out.transpose(1, 2).contiguous().view(b, tq, d))
+        return x + torch.tanh(self.gate) * out
+
+
+def _causal_pad_mask(valid: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Build [B, 1, T, T] additive causal + key-padding mask (never all -inf)."""
+    b, t = valid.shape
+    device = valid.device
+    causal = torch.tril(torch.ones((t, t), dtype=torch.bool, device=device))
+    allowed = causal[None, :, :] & valid[:, None, :]
+    # Ensure every query row attends to at least itself so padded rows don't produce NaN.
+    eye = torch.eye(t, dtype=torch.bool, device=device)[None, :, :]
+    allowed = allowed | (~allowed.any(dim=-1, keepdim=True) & eye)
+    return torch.where(allowed[:, None, :, :], torch.zeros((), dtype=dtype, device=device), torch.full((), -1e9, dtype=dtype, device=device))
+
+
+class QwenPointerLM(nn.Module):
+    def __init__(self, cfg: GraftConfig = GraftConfig(), *, base_model: nn.Module | None = None):
+        super().__init__()
+        self.cfg = cfg
+        self.base = (
+            base_model
+            if base_model is not None
+            else AutoModelForCausalLM.from_pretrained(cfg.model_id)
+        )
+        for p in self.base.parameters():
+            p.requires_grad = False
+
+        d = self.base.config.hidden_size
+        self.vocab_size = self.base.config.vocab_size
+        self.cite_offset = self.vocab_size
+        self.unlock_id = self.vocab_size + cfg.k_slots
+
+        # Light LoRA on decoder layers after the frozen span-encoder layers.
+        if cfg.lora_rank > 0:
+            for layer in self.base.model.layers[cfg.span_layers :]:
+                layer.self_attn.q_proj = LoRALinear(
+                    layer.self_attn.q_proj, rank=cfg.lora_rank, alpha=cfg.lora_alpha
+                )
+                layer.self_attn.v_proj = LoRALinear(
+                    layer.self_attn.v_proj, rank=cfg.lora_rank, alpha=cfg.lora_alpha
+                )
+
+        # Trainable pointer + slot-identity embeddings & gated cross-attention stations.
+        self.slot_id_emb = nn.Embedding(cfg.k_slots, d)
+        self.cite_in_emb = nn.Parameter(torch.zeros(1, d))
+        self.unlock_in_emb = nn.Parameter(torch.zeros(1, d))
+        nn.init.normal_(self.slot_id_emb.weight, std=0.02)
+        nn.init.normal_(self.cite_in_emb, std=0.02)
+        nn.init.normal_(self.unlock_in_emb, std=0.02)
+
+        self.slot_key_proj = nn.Linear(d, d, bias=False)
+        self.cite_q = nn.Linear(d, d, bias=False)
+        self.unlock_head = nn.Linear(d, 1, bias=True)
+
+        self.cross_layers = nn.ModuleDict(
+            {str(i): GatedCrossAttention(d) for i in cfg.cross_attn_layers}
+        )
+
+    def _run_qwen_layer(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor,
+        position_ids: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor:
+        out = layer(
+            x,
+            attention_mask=attn_mask,
+            position_ids=position_ids,
+            position_embeddings=position_embeddings,
+        )
+        return out[0] if isinstance(out, tuple) else out
+
+    def encode_slots(
+        self,
+        slot_tokens: torch.Tensor,
+        slot_attn_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Encode [B, K, L] slots with Qwen's frozen first layers -> (mem, flat_valid, slot_keys, slot_valid)."""
+        b, k, l = slot_tokens.shape
+        valid_tok = slot_attn_mask.bool()  # [B, K, L]
+        slot_valid = valid_tok.any(dim=-1)  # [B, K]
+
+        flat_ids = slot_tokens.reshape(b * k, l)
+        flat_mask = valid_tok.reshape(b * k, l)
+
+        with torch.no_grad():
+            x = self.base.model.embed_tokens(flat_ids)
+            pos_ids = torch.arange(l, device=x.device).unsqueeze(0).expand(b * k, -1)
+            pos_emb = self.base.model.rotary_emb(x, pos_ids)
+            attn_mask = _causal_pad_mask(flat_mask, x.dtype)
+            for layer in self.base.model.layers[: self.cfg.span_layers]:
+                x = self._run_qwen_layer(layer, x, attn_mask, pos_ids, pos_emb)
+
+        x = x.detach().view(b, k, l, -1)
+        slot_tags = self.slot_id_emb.weight[:k].to(x.dtype)  # [K, D]
+
+        weights = valid_tok.to(x.dtype).unsqueeze(-1)
+        pooled = (x * weights).sum(dim=2) / weights.sum(dim=2).clamp(min=1.0)
+        slot_keys = self.slot_key_proj(pooled) + slot_tags[None, :, :]  # [B, K, D]
+
+        mem = (x + slot_tags[None, :, None, :]).reshape(b, k * l, -1)
+        flat_valid = valid_tok.reshape(b, k * l)
+        return mem, flat_valid, slot_keys, slot_valid
+
+    def _hard_slot_lock_mask(
+        self,
+        tokens: torch.Tensor,
+        flat_valid: torch.Tensor,
+        k: int,
+        l: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Hard Slot-Lock: CITE(k) locks cross-attention to ONLY slot k; UNLOCK releases lock."""
+        _, t = tokens.shape
+        v = self.vocab_size
+        is_cite = (tokens >= v) & (tokens < v + k)
+        is_unlock = tokens == (v + k)
+        is_event = is_cite | is_unlock
+
+        pos = torch.arange(t, device=tokens.device)[None, :]
+        last_pos = torch.where(is_event, pos, -1).cummax(dim=1).values
+        has_event = last_pos >= 0
+        last_tok = tokens.gather(1, last_pos.clamp(min=0))
+        is_locked = has_event & (last_tok >= v) & (last_tok < v + k)
+        locked_slot = (last_tok - v).clamp(0, k - 1)
+
+        slot_ids = torch.arange(k, device=tokens.device)[None, None, :]
+        allow_slot = torch.where(is_locked[:, :, None], slot_ids == locked_slot[:, :, None], True)
+        allow_tok = allow_slot.repeat_interleave(l, dim=-1) & flat_valid[:, None, :]
+
+        # Fallback if a row has no valid memory tokens (prevents NaN softmax).
+        empty_row = ~allow_tok.any(dim=-1, keepdim=True)
+        fallback = torch.zeros_like(allow_tok)
+        fallback[:, :, 0] = True
+        allow_tok = torch.where(empty_row, fallback, allow_tok)
+
+        zero = torch.zeros((), dtype=dtype, device=tokens.device)
+        neg = torch.full((), -1e9, dtype=dtype, device=tokens.device)
+        return torch.where(allow_tok[:, None, :, :], zero, neg)
+
+    def decode(
+        self,
+        tokens: torch.Tensor,
+        token_valid: torch.Tensor,
+        mem: torch.Tensor,
+        flat_valid: torch.Tensor,
+        slot_keys: torch.Tensor,
+        slot_valid: torch.Tensor,
+    ) -> torch.Tensor:
+        """Decode [B, T] unified token+pointer+unlock IDs -> [B, T, V + K + 1] logits."""
+        b, t = tokens.shape
+        k = slot_keys.shape[1]
+        l = mem.shape[1] // k
+        v = self.vocab_size
+
+        base_ids = tokens.clamp(max=v - 1)
+        x = self.base.model.embed_tokens(base_ids)
+
+        is_cite = (tokens >= v) & (tokens < v + k)
+        is_unlock = tokens == (v + k)
+        if is_cite.any():
+            cite_idx = (tokens - v).clamp(0, k - 1)
+            cite_vec = (self.cite_in_emb + self.slot_id_emb(cite_idx)).to(x.dtype)
+            x = torch.where(is_cite.unsqueeze(-1), cite_vec, x)
+        if is_unlock.any():
+            x = torch.where(is_unlock.unsqueeze(-1), self.unlock_in_emb.to(x.dtype), x)
+
+        pos_ids = torch.arange(t, device=x.device).unsqueeze(0).expand(b, -1)
+        pos_emb = self.base.model.rotary_emb(x, pos_ids)
+        self_mask = _causal_pad_mask(token_valid.bool(), x.dtype)
+        step_mask = self._hard_slot_lock_mask(tokens, flat_valid, k, l, x.dtype)
+
+        for idx, layer in enumerate(self.base.model.layers):
+            x = self._run_qwen_layer(layer, x, self_mask, pos_ids, pos_emb)
+            key = str(idx)
+            if key in self.cross_layers:
+                x = self.cross_layers[key](x, mem, step_mask)
+
+        h = self.base.model.norm(x)
+        vocab_logits = self.base.lm_head(h)
+        scale = 1.0 / math.sqrt(h.shape[-1])
+        cite_logits = torch.bmm(self.cite_q(h), slot_keys.transpose(1, 2)) * scale
+        cite_logits = cite_logits.masked_fill(~slot_valid[:, None, :], -1e9)
+        unlock_logit = self.unlock_head(h)
+        return torch.cat([vocab_logits, cite_logits, unlock_logit], dim=-1)
+
+    def forward(
+        self,
+        tokens: torch.Tensor,
+        token_valid: torch.Tensor,
+        slot_tokens: torch.Tensor,
+        slot_attn_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        mem, flat_valid, slot_keys, slot_valid = self.encode_slots(slot_tokens, slot_attn_mask)
+        return self.decode(tokens, token_valid, mem, flat_valid, slot_keys, slot_valid)
+
+    def trainable_parameters(self) -> list[nn.Parameter]:
+        return [p for p in self.parameters() if p.requires_grad]
+
+    def save_adapter(self, path: str | Path) -> None:
+        state = {
+            name: param.detach().to(torch.bfloat16).cpu().contiguous()
+            for name, param in self.named_parameters()
+            if param.requires_grad
+        }
+        save_file(state, str(path))
+
+    def load_adapter(self, path: str | Path) -> None:
+        loaded = load_file(str(path))
+        own = dict(self.named_parameters())
+        missing = [k for k in loaded if k not in own]
+        if missing:
+            raise ValueError(f"Adapter keys not found in model: {missing[:5]}")
+        with torch.no_grad():
+            for name, tensor in loaded.items():
+                own[name].copy_(tensor.to(device=own[name].device, dtype=own[name].dtype))
+
+
+def tokenize_slots(
+    slots: tuple[Chunk, ...],
+    tokenizer,
+    cfg: GraftConfig,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    ids_rows: list[list[int]] = []
+    mask_rows: list[list[int]] = []
+    for i in range(cfg.k_slots):
+        if i < len(slots):
+            text = f"{slots[i].file}: {slots[i].text}"
+            toks = tokenizer.encode(text, add_special_tokens=False)[: cfg.max_span_len]
+            if not toks:
+                toks = [pad_id]
+            pad_n = cfg.max_span_len - len(toks)
+            ids_rows.append(toks + [pad_id] * pad_n)
+            mask_rows.append([1] * len(toks) + [0] * pad_n)
+        else:
+            ids_rows.append([pad_id] * cfg.max_span_len)
+            mask_rows.append([0] * cfg.max_span_len)
+    return (
+        torch.tensor([ids_rows], dtype=torch.long, device=device),
+        torch.tensor([mask_rows], dtype=torch.long, device=device),
+    )
+
+
+def format_prompt(question: str, tokenizer) -> list[int]:
+    text = f"Question: {question.strip()}\nAnswer:"
+    return tokenizer.encode(text, add_special_tokens=True)
+
+
+def render_graft(
+    token_ids: list[int],
+    slots: tuple[Chunk, ...],
+    tokenizer,
+    vocab_size: int,
+    k_slots: int,
+    prompt_tokens: int,
+) -> GraftAnswer:
+    buf: list[int] = []
+    parts: list[str] = []
+    citations: list[str] = []
+    unlock_id = vocab_size + k_slots
+
+    def flush() -> None:
+        if buf:
+            parts.append(tokenizer.decode(buf, skip_special_tokens=True))
+            buf.clear()
+
+    for tid in token_ids:
+        if tid == tokenizer.eos_token_id:
+            break
+        if tid < vocab_size:
+            buf.append(tid)
+        elif tid < vocab_size + len(slots):
+            flush()
+            ref = slots[tid - vocab_size].format_ref()
+            citations.append(ref)
+            parts.append(ref)
+        elif tid == unlock_id:
+            continue
+
+    flush()
+    return GraftAnswer(
+        text="".join(parts).strip(),
+        citations=tuple(citations),
+        prompt_tokens=prompt_tokens,
+        generated_tokens=len(token_ids),
+    )
+
+
+@torch.no_grad()
+def generate_graft(
+    model: QwenPointerLM,
+    tokenizer,
+    index: ChunkIndex,
+    question: str,
+    *,
+    max_new_tokens: int = 128,
+    slots_override: tuple[Chunk, ...] | None = None,
+) -> tuple[GraftAnswer, tuple[Chunk, ...]]:
+    model.eval()
+    device = next(model.parameters()).device
+    slots = slots_override if slots_override is not None else retrieve_chunks(index, question, k=model.cfg.k_slots)
+    slot_ids, slot_mask = tokenize_slots(slots, tokenizer, model.cfg, device)
+    mem, flat_valid, slot_keys, slot_valid = model.encode_slots(slot_ids, slot_mask)
+
+    prompt = format_prompt(question, tokenizer)
+    seq = list(prompt)
+    generated: list[int] = []
+
+    for _ in range(max_new_tokens):
+        x = torch.tensor([seq], dtype=torch.long, device=device)
+        valid = torch.ones_like(x)
+        logits = model.decode(x, valid, mem, flat_valid, slot_keys, slot_valid)
+        nxt = int(logits[0, -1].argmax().item())
+        if nxt == tokenizer.eos_token_id:
+            break
+        seq.append(nxt)
+        generated.append(nxt)
+
+    return render_graft(generated, slots, tokenizer, model.vocab_size, model.cfg.k_slots, len(prompt)), slots

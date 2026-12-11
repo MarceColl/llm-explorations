@@ -3,37 +3,20 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass
 
-# Disjoint vocabularies guarantee zero entity memorization between train and eval.
-_TRAIN_PREFIXES = (
-    "amber", "brisk", "cedar", "delta", "ember", "flint", "grove", "haven",
-    "ivory", "juniper", "kelp", "lumen", "maple", "nova", "opal", "prism",
-    "quartz", "ridge", "slate", "terra", "umber", "velvet", "willow", "xenon",
-)
+# Eval uses clean English-like names; train uses random strings so zero names can be memorized.
 _EVAL_PREFIXES = (
     "cobalt", "zephyr", "kestrel", "aurora", "basalt", "cipher", "draco", "fable",
     "garnet", "helios", "indigo", "jasper", "kronos", "lynx", "mirage", "nimbus",
     "onyx", "polaris", "quasar", "raven", "solstice", "titan", "vortex", "wraith",
 )
-
-_TRAIN_SUFFIXES = (
-    "api", "auth", "cache", "edge", "feed", "gate", "hub", "index",
-    "jobs", "mail", "mesh", "node", "pay", "queue", "relay", "store",
-)
 _EVAL_SUFFIXES = (
     "billing", "broker", "catalog", "daemon", "engine", "finder", "guard", "ingest",
     "ledger", "mapper", "notify", "oracle", "proxy", "router", "search", "worker",
-)
-
-_TRAIN_OWNERS = (
-    "alice", "bruno", "clara", "diego", "elena", "farid", "greta", "hiro",
-    "ines", "jonas", "keiko", "liam", "marta", "nikolai", "olga", "pablo",
 )
 _EVAL_OWNERS = (
     "nadia", "oscar", "priya", "quinn", "rafael", "soren", "tessa", "uma",
     "viktor", "wendy", "xavier", "yara", "zander", "freya", "mateo", "leila",
 )
-
-_TRAIN_REGIONS = ("us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-east-1")
 _EVAL_REGIONS = ("ca-west-1", "eu-north-1", "sa-east-1", "ap-south-2", "me-west-1")
 
 
@@ -70,21 +53,38 @@ class World:
     split: str
 
 
-def _pools(split: str):
-    if split == "train":
-        return _TRAIN_PREFIXES, _TRAIN_SUFFIXES, _TRAIN_OWNERS, _TRAIN_REGIONS
-    return _EVAL_PREFIXES, _EVAL_SUFFIXES, _EVAL_OWNERS, _EVAL_REGIONS
+_ALPHA = "abcdefghijklmnopqrstuvwxyz"
+
+
+def _rand_word(rng: random.Random, lo: int, hi: int) -> str:
+    return "".join(rng.choice(_ALPHA) for _ in range(rng.randint(lo, hi)))
+
+
+def _rand_train_service(rng: random.Random, use_tag: bool) -> str:
+    tag = f"-{rng.randint(2, 99)}" if use_tag else ""
+    return f"{_rand_word(rng, 3, 7)}-{_rand_word(rng, 3, 7)}{tag}"
+
+
+def _rand_train_region(rng: random.Random) -> str:
+    return f"{_rand_word(rng, 2, 2)}-{_rand_word(rng, 4, 6)}-{rng.randint(1, 9)}"
 
 
 def make_world(rng: random.Random, n_files: int = 40, split: str = "train") -> World:
-    prefixes, suffixes, owners, regions = _pools(split)
     used_names: set[str] = set()
     files: dict[str, str] = {}
     services: list[ServiceRecord] = []
 
     while len(services) < n_files:
-        tag = f"-{rng.randint(2, 99)}" if len(used_names) >= 120 else ""
-        name = f"{rng.choice(prefixes)}-{rng.choice(suffixes)}{tag}"
+        use_tag = len(used_names) >= 120
+        if split == "train":
+            name = _rand_train_service(rng, use_tag or rng.random() < 0.2)
+            owner = _rand_word(rng, 4, 8)
+            region = _rand_train_region(rng)
+        else:
+            tag = f"-{rng.randint(2, 99)}" if use_tag else ""
+            name = f"{rng.choice(_EVAL_PREFIXES)}-{rng.choice(_EVAL_SUFFIXES)}{tag}"
+            owner = rng.choice(_EVAL_OWNERS)
+            region = rng.choice(_EVAL_REGIONS)
         if name in used_names:
             continue
         used_names.add(name)
@@ -94,8 +94,6 @@ def make_world(rng: random.Random, n_files: int = 40, split: str = "train") -> W
         timeout = rng.randint(5, 300)
         memory = rng.choice((128, 256, 512, 768, 1024, 1536, 2048, 4096, 8192))
         retries = rng.randint(1, 9)
-        owner = rng.choice(owners)
-        region = rng.choice(regions)
 
         fact_rows = [
             ("port", f"service {name} port is {port}"),
@@ -139,22 +137,22 @@ def _sample_single(rng: random.Random, world: World) -> Episode:
     match field:
         case "port":
             q = f"What port does {svc.name} use?"
-            parts = (f"{svc.name} uses port {svc.port} ", cite, ".")
+            parts = (cite, f" {svc.name} uses port {svc.port}.")
         case "timeout":
             q = f"What is the timeout of {svc.name}?"
-            parts = (f"{svc.name} has timeout {svc.timeout}s ", cite, ".")
+            parts = (cite, f" {svc.name} has timeout {svc.timeout}s.")
         case "memory":
             q = f"How much memory does {svc.name} use?"
-            parts = (f"{svc.name} uses {svc.memory}MB ", cite, ".")
+            parts = (cite, f" {svc.name} uses {svc.memory}MB.")
         case "retries":
             q = f"How many retries does {svc.name} allow?"
-            parts = (f"{svc.name} allows {svc.retries} retries ", cite, ".")
+            parts = (cite, f" {svc.name} allows {svc.retries} retries.")
         case "owner":
             q = f"Who owns {svc.name}?"
-            parts = (f"{svc.name} is owned by {svc.owner} ", cite, ".")
+            parts = (cite, f" {svc.name} is owned by {svc.owner}.")
         case "region":
             q = f"Which region runs {svc.name}?"
-            parts = (f"{svc.name} runs in {svc.region} ", cite, ".")
+            parts = (cite, f" {svc.name} runs in {svc.region}.")
     return Episode(question=q, parts=parts, kind="single")
 
 
@@ -175,22 +173,27 @@ def _sample_compare(rng: random.Random, world: World) -> Episode:
         verdict = "Both are equal."
 
     parts = (
-        f"{svc_a.name} has {val_a}{unit} ",
         cite_a,
-        f", {svc_b.name} has {val_b}{unit} ",
+        f" {svc_a.name}: {val_a}{unit}; ",
         cite_b,
-        f"; {verdict}",
+        f" {svc_b.name}: {val_b}{unit} -> {verdict}",
     )
     return Episode(question=q, parts=parts, kind="compare")
 
 
 def _sample_abstain(rng: random.Random, world: World) -> Episode:
-    prefixes, suffixes, _, _ = _pools(world.split)
     existing = {s.name for s in world.services}
     use_tag = len(existing) >= 120
     while True:
-        tag = f"-{rng.randint(2, 99)}" if use_tag else ""
-        missing = f"{rng.choice(prefixes)}-{rng.choice(suffixes)}{tag}"
+        if world.split == "train":
+            if rng.random() < 0.5:
+                base = rng.choice(world.services).name.split("-")[0]
+                missing = f"{base}-{_rand_word(rng, 3, 7)}"
+            else:
+                missing = _rand_train_service(rng, use_tag or rng.random() < 0.2)
+        else:
+            tag = f"-{rng.randint(2, 99)}" if use_tag else ""
+            missing = f"{rng.choice(_EVAL_PREFIXES)}-{rng.choice(_EVAL_SUFFIXES)}{tag}"
         if missing not in existing:
             break
     field = rng.choice(("port", "timeout", "memory", "owner", "region"))

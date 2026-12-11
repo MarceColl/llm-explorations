@@ -18,12 +18,12 @@ VOCAB_SIZE = 260
 @dataclass(frozen=True, slots=True)
 class ModelConfig:
     d_model: int = 256
-    n_heads: int = 4
+    n_heads: int = 8
     n_span_layers: int = 2
     n_dec_layers: int = 4
     k_slots: int = 8
-    max_span_len: int = 64
-    max_seq_len: int = 256
+    max_span_len: int = 48
+    max_seq_len: int = 160
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +35,12 @@ class RenderedAnswer:
 
 
 class Attention(nn.Module):
-    def __init__(self, d_model: int, n_heads: int):
+    def __init__(self, d_model: int, n_heads: int, *, use_rope: bool = False):
         super().__init__()
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.scale = 1.0 / math.sqrt(self.head_dim)
+        self.rope = nn.RoPE(self.head_dim) if use_rope else None
         self.wq = nn.Linear(d_model, d_model, bias=False)
         self.wk = nn.Linear(d_model, d_model, bias=False)
         self.wv = nn.Linear(d_model, d_model, bias=False)
@@ -51,6 +52,9 @@ class Attention(nn.Module):
         qh = self.wq(q).reshape(b, tq, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
         kh = self.wk(kv).reshape(b, tk, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
         vh = self.wv(kv).reshape(b, tk, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
+        if self.rope is not None:
+            qh = self.rope(qh)
+            kh = self.rope(kh)
         out = mx.fast.scaled_dot_product_attention(qh, kh, vh, scale=self.scale, mask=mask)
         return self.wo(out.transpose(0, 2, 1, 3).reshape(b, tq, d))
 
@@ -66,25 +70,26 @@ class MLP(nn.Module):
 
 
 class SpanBlock(nn.Module):
-    def __init__(self, d_model: int, n_heads: int):
+    def __init__(self, d_model: int, n_heads: int, *, use_rope: bool):
         super().__init__()
         self.norm1 = nn.RMSNorm(d_model)
-        self.attn = Attention(d_model, n_heads)
+        self.attn = Attention(d_model, n_heads, use_rope=use_rope)
         self.norm2 = nn.RMSNorm(d_model)
         self.mlp = MLP(d_model)
 
     def __call__(self, x: mx.array, mask: mx.array) -> mx.array:
-        x = x + self.attn(self.norm1(x), self.norm1(x), mask=mask)
+        h = self.norm1(x)
+        x = x + self.attn(h, h, mask=mask)
         return x + self.mlp(self.norm2(x))
 
 
 class DecoderBlock(nn.Module):
-    def __init__(self, d_model: int, n_heads: int):
+    def __init__(self, d_model: int, n_heads: int, *, use_rope: bool):
         super().__init__()
         self.norm1 = nn.RMSNorm(d_model)
-        self.self_attn = Attention(d_model, n_heads)
+        self.self_attn = Attention(d_model, n_heads, use_rope=use_rope)
         self.norm2 = nn.RMSNorm(d_model)
-        self.cross_attn = Attention(d_model, n_heads)
+        self.cross_attn = Attention(d_model, n_heads, use_rope=False)
         self.norm3 = nn.RMSNorm(d_model)
         self.mlp = MLP(d_model)
 
@@ -100,19 +105,24 @@ class MemPointerLM(nn.Module):
         super().__init__()
         self.cfg = cfg
         d = cfg.d_model
+        self.emb_scale = math.sqrt(d)
 
         self.tok_emb = nn.Embedding(VOCAB_SIZE, d)
-        self.span_pos_emb = nn.Embedding(cfg.max_span_len, d)
-        self.dec_pos_emb = nn.Embedding(cfg.max_seq_len, d)
         self.slot_id_emb = nn.Embedding(cfg.k_slots, d)
         self.cite_in_emb = mx.zeros((1, d))
 
-        self.span_blocks = [SpanBlock(d, cfg.n_heads) for _ in range(cfg.n_span_layers)]
+        # Alternating RoPE / NoPE layers (iRoPE) for position-invariant induction + content match.
+        self.span_blocks = [
+            SpanBlock(d, cfg.n_heads, use_rope=(i % 2 == 0)) for i in range(cfg.n_span_layers)
+        ]
         self.span_norm = nn.RMSNorm(d)
         self.slot_key_proj = nn.Linear(d, d, bias=False)
 
-        self.dec_blocks = [DecoderBlock(d, cfg.n_heads) for _ in range(cfg.n_dec_layers)]
+        self.dec_blocks = [
+            DecoderBlock(d, cfg.n_heads, use_rope=(i % 2 == 0)) for i in range(cfg.n_dec_layers)
+        ]
         self.dec_norm = nn.RMSNorm(d)
+        self.lm_head = nn.Linear(d, VOCAB_SIZE, bias=False)
         self.cite_q = nn.Linear(d, d, bias=False)
 
     def encode_slots(
@@ -123,11 +133,8 @@ class MemPointerLM(nn.Module):
         valid_tok = slot_tokens != PAD  # [B, K, L]
         slot_valid = mx.any(valid_tok, axis=-1)  # [B, K]
 
-        pos = mx.arange(l)
-        x = self.tok_emb(slot_tokens) + self.span_pos_emb(pos)  # [B, K, L, D]
-        x = x.reshape(b * k, l, -1)
+        x = (self.tok_emb(slot_tokens) * self.emb_scale).reshape(b * k, l, -1)
 
-        # Avoid all-masked rows (empty slots) producing NaN in softmax.
         key_valid = valid_tok.reshape(b * k, l)
         safe_valid = mx.where(mx.any(key_valid, axis=-1, keepdims=True), key_valid, True)
         span_mask = mx.where(safe_valid[:, None, None, :], 0.0, -1e9)
@@ -136,13 +143,11 @@ class MemPointerLM(nn.Module):
             x = blk(x, span_mask)
         x = self.span_norm(x).reshape(b, k, l, -1)
 
-        slot_tags = self.slot_id_emb.weight[:k]  # [K, D]
-        # Mean-pool valid bytes per slot for slot key, then tag with slot identity.
+        slot_tags = self.slot_id_emb.weight[:k] * self.emb_scale  # [K, D]
         weights = valid_tok.astype(x.dtype)[..., None]
         pooled = (x * weights).sum(axis=2) / mx.maximum(weights.sum(axis=2), 1.0)
         slot_keys = self.slot_key_proj(pooled) + slot_tags[None, :, :]  # [B, K, D]
 
-        # Tag every memory token with its slot identity so cross-attention carries provenance.
         mem = (x + slot_tags[None, :, None, :]).reshape(b, k * l, -1)
         flat_valid = valid_tok.reshape(b, k * l)
         safe_mem = mx.where(mx.any(flat_valid, axis=-1, keepdims=True), flat_valid, True)
@@ -157,20 +162,35 @@ class MemPointerLM(nn.Module):
         slot_keys: mx.array,
         slot_valid: mx.array,
     ) -> mx.array:
-        """Decode [B, T] token+pointer sequence -> unified [B, T, V + K] logits."""
+        """Decode [B, T] token+pointer sequence -> unified [B, T, V + K] logits.
+
+        Hard Slot-Lock: once a CITE(k) pointer is emitted, cross-attention locks exclusively
+        to slot k until the next CITE pointer is emitted—making citations causally faithful.
+        """
         _, t = tokens.shape
         k = slot_keys.shape[1]
+        l = mem.shape[1] // k
 
-        # Unified input embedding table: [V vocab bytes | K pointer embeddings].
+        is_cite = tokens >= VOCAB_SIZE
+        pos = mx.arange(t)[None, :]
+        last_cite_pos = mx.cummax(mx.where(is_cite, pos, -1), axis=1)
+        has_lock = last_cite_pos >= 0
+        locked_slot = mx.take_along_axis(tokens, mx.maximum(last_cite_pos, 0), axis=1) - VOCAB_SIZE
+
+        slot_ids = mx.arange(k)[None, None, :]
+        allow_slot = mx.where(has_lock[:, :, None], slot_ids == locked_slot[:, :, None], True)
+        allow_tok = mx.repeat(allow_slot, l, axis=-1)[:, None, :, :]
+        step_mask = mx.where(allow_tok, mem_mask, -1e9)
+
         cite_embs = self.cite_in_emb + self.slot_id_emb.weight[:k]
-        embed_table = mx.concatenate([self.tok_emb.weight, cite_embs], axis=0)
-        x = embed_table[tokens] + self.dec_pos_emb(mx.arange(t))
+        embed_table = mx.concatenate([self.tok_emb.weight, cite_embs], axis=0) * self.emb_scale
+        x = embed_table[tokens]
 
         for blk in self.dec_blocks:
-            x = blk(x, mem, mem_mask)
+            x = blk(x, mem, step_mask)
         h = self.dec_norm(x)
 
-        vocab_logits = h @ self.tok_emb.weight.T
+        vocab_logits = self.lm_head(h)
         scale = 1.0 / math.sqrt(self.cfg.d_model)
         cite_logits = (self.cite_q(h) @ slot_keys.transpose(0, 2, 1)) * scale
         cite_logits = mx.where(slot_valid[:, None, :], cite_logits, -1e9)
@@ -229,7 +249,7 @@ def generate(
     index: Index,
     question: str,
     *,
-    max_new_tokens: int = 160,
+    max_new_tokens: int = 120,
     slots_override: tuple[Span, ...] | None = None,
 ) -> tuple[RenderedAnswer, tuple[Span, ...]]:
     cfg = model.cfg
