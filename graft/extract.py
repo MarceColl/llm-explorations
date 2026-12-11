@@ -260,19 +260,40 @@ def format_repl_answer(
 ) -> str:
     """Format a FieldExtraction for interactive terminal REPL display."""
     red = "\033[1;31m" if ansi else ""
+    red_bg = "\033[1;97;41m" if ansi else ""
     purple = "\033[35m" if ansi else ""
+    cyan = "\033[1;36m" if ansi else ""
+    bold = "\033[1m" if ansi else ""
     dim = "\033[2m" if ansi else ""
     reset = "\033[0m" if ansi else ""
 
+    total_ms = f.read_ms + f.gen_ms
+    total_str = f"{total_ms / 1000:.2f}s" if total_ms >= 1000 else f"{total_ms:.0f}ms"
     lines: list[str] = []
+
+    if f.status == "conflict":
+        badge = f"{red_bg} CONFLICT {reset}" if ansi else "CONFLICT"
+        lines.append(f"A> {badge} {purple}conf {f.confidence * 100:.0f}% · {total_str}{reset}")
+        if f.reason:
+            lines.append(f"   {f.reason}")
+        for idx, opt in enumerate(f.options, 1):
+            lines.append("")
+            lines.append(
+                f"   {cyan}[{idx}] {opt.citation}{reset} → {bold}{opt.raw_text}{reset} "
+                f"{dim}(conf {opt.read_prob * 100:.0f}%){reset}"
+            )
+            if opt.excerpt:
+                rendered = format_highlighted_excerpt(opt.excerpt, opt.raw_text, ansi=ansi)
+                for line in rendered.splitlines():
+                    lines.append(f"   {dim}|{reset} {line}")
+        return "\n".join(lines)
+
     if f.status == "not_found":
         ans_display = f"{red}NOT FOUND{reset}" if compact else (f.raw_text or "Not found.")
     else:
         ans_display = f.raw_text
     lines.append(f"A> {ans_display}")
 
-    total_ms = f.read_ms + f.gen_ms
-    total_str = f"{total_ms / 1000:.2f}s" if total_ms >= 1000 else f"{total_ms:.0f}ms"
     if compact:
         lines.append(f"   {purple}conf {f.confidence * 100:.0f}% · {total_str}{reset}")
     else:
@@ -280,9 +301,6 @@ def format_repl_answer(
             f"   (status={f.status}, conf={f.confidence:.2f}, rel={f.bm25_score:.2f}, "
             f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)"
         )
-
-    if f.reason:
-        lines.append(f"   {red}conflict:{reset} {f.reason}")
 
     for opt in f.options:
         if opt.excerpt:
