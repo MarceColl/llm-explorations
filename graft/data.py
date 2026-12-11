@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import re
 from dataclasses import dataclass
 
 import torch
@@ -477,6 +478,134 @@ def load_sciq_examples(
         )
 
     return examples
+
+
+_NUM_RE = re.compile(r"\b(\d{1,5})\b")
+
+
+def make_cross_domain_abstentions(
+    source_examples: list[GroundedExample],
+    *,
+    n_examples: int = 4500,
+    seed: int = 91,
+) -> list[GroundedExample]:
+    """Pair real questions with unrelated real (mostly code/web) chunks so code abstention generalizes."""
+    rng = random.Random(seed)
+    pool = [e for e in source_examples if e.slots]
+    if len(pool) < 2:
+        return []
+
+    # Bias slot donors toward real code chunks (.py) so the model learns to abstain on code too.
+    code_donors = [e for e in pool if any(c.file.endswith(".py") for c in e.slots)]
+    out: list[GroundedExample] = []
+
+    for _ in range(n_examples):
+        q_ex = rng.choice(pool)
+        if code_donors and rng.random() < 0.70:
+            s_ex = rng.choice(code_donors)
+        else:
+            s_ex = rng.choice(pool)
+        if q_ex is s_ex:
+            continue
+        # Ensure zero file overlap between the question's true slots and donor slots.
+        q_files = {c.file for c in q_ex.slots}
+        if any(c.file in q_files for c in s_ex.slots):
+            continue
+        slots = list(s_ex.slots)
+        rng.shuffle(slots)
+        out.append(
+            GroundedExample(
+                question=q_ex.question,
+                slots=tuple(slots),
+                target_parts=(ABSTAIN_TEXT,),
+                kind="abstain",
+            )
+        )
+    return out
+
+
+def make_contradiction_examples(
+    source_examples: list[GroundedExample],
+    *,
+    n_examples: int = 3500,
+    seed: int = 92,
+) -> list[GroundedExample]:
+    """Clone real single-fact chunks with a mutated number into a 2nd slot to teach conflict detection."""
+    rng = random.Random(seed)
+    candidates = [
+        e
+        for e in source_examples
+        if e.kind == "single"
+        and len(e.slots) >= 2
+        and len(e.target_parts) >= 3
+        and isinstance(e.target_parts[1], CiteRef)
+        and isinstance(e.target_parts[2], str)
+    ]
+    rng.shuffle(candidates)
+    alt_prefixes = ("archive/", "legacy/", "v1/", "old_", "alt_")
+    out: list[GroundedExample] = []
+
+    for ex in candidates:
+        if len(out) >= n_examples:
+            break
+        cite = ex.target_parts[1]
+        assert isinstance(cite, CiteRef)
+        ans = ex.target_parts[2].strip()
+        m = _NUM_RE.search(ans)
+        if not m:
+            continue
+        orig_str = m.group(1)
+        orig_chunk = ex.slots[cite.slot_idx]
+        if orig_str not in orig_chunk.text:
+            continue
+
+        orig_val = int(orig_str)
+        delta = rng.choice((-3, -2, -1, 1, 2, 3, 5, 10, 20, 50))
+        new_val = max(1, orig_val + delta)
+        if new_val == orig_val:
+            new_val = orig_val + 7
+        new_str = str(new_val)
+
+        alt_chunk = Chunk(
+            file=f"{rng.choice(alt_prefixes)}{orig_chunk.file}",
+            line_start=orig_chunk.line_start,
+            line_end=orig_chunk.line_end,
+            text=orig_chunk.text.replace(orig_str, new_str, 1),
+        )
+        alt_ans = ans.replace(orig_str, new_str, 1)
+
+        # Replace one distractor slot with the conflicting chunk and shuffle all slots.
+        distractors = [c for i, c in enumerate(ex.slots) if i != cite.slot_idx]
+        new_slots = [orig_chunk, alt_chunk, *distractors[: len(ex.slots) - 2]]
+        rng.shuffle(new_slots)
+
+        k1 = new_slots.index(orig_chunk)
+        k2 = new_slots.index(alt_chunk)
+        # Cite in deterministic slot-index order? Better: random order (already shuffled) matching k1, k2.
+        if rng.random() < 0.5:
+            k1, k2 = k2, k1
+            ans, alt_ans = alt_ans, ans
+
+        out.append(
+            GroundedExample(
+                question=ex.question,
+                slots=tuple(new_slots),
+                target_parts=(
+                    " ",
+                    CiteRef(k1),
+                    f" {ans}",
+                    UnlockRef(),
+                    " vs ",
+                    CiteRef(k2),
+                    f" {alt_ans}",
+                    UnlockRef(),
+                    " (conflicting sources)",
+                ),
+                kind="conflict",
+            )
+        )
+
+    return out
 
 
 def load_synthetic_examples(

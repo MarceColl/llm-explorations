@@ -22,6 +22,8 @@ from graft.data import (
     load_sciq_examples,
     load_squad_v2_examples,
     load_synthetic_examples,
+    make_contradiction_examples,
+    make_cross_domain_abstentions,
 )
 from graft.model import GraftConfig, QwenPointerLM, generate_graft
 
@@ -55,6 +57,7 @@ def evaluate(
     stats = {
         "cite_exact": [0, 0],
         "abstain_exact": [0, 0],
+        "conflict_exact": [0, 0],
     }
 
     for i, ex in enumerate(subset):
@@ -69,12 +72,16 @@ def evaluate(
         )
         exp_cites = _expected_cites(ex)
         stats["cite_exact"][1] += 1
-        if ans.citations == exp_cites:
+        if set(ans.citations) == set(exp_cites) and len(ans.citations) == len(exp_cites):
             stats["cite_exact"][0] += 1
         if ex.kind == "abstain":
             stats["abstain_exact"][1] += 1
             if "not found" in ans.text.lower() and len(ans.citations) == 0:
                 stats["abstain_exact"][0] += 1
+        elif ex.kind == "conflict":
+            stats["conflict_exact"][1] += 1
+            if set(ans.citations) == set(exp_cites) and "conflict" in ans.text.lower():
+                stats["conflict_exact"][0] += 1
 
         if i < show_samples:
             print(f"    [{ex.kind:7s}] Q: {ex.question}")
@@ -98,6 +105,8 @@ def main() -> None:
     parser.add_argument("--code-max", type=int, default=8000)
     parser.add_argument("--dolly-max", type=int, default=2000)
     parser.add_argument("--sciq-max", type=int, default=2000)
+    parser.add_argument("--abstain-max", type=int, default=4500)
+    parser.add_argument("--conflict-max", type=int, default=3500)
     parser.add_argument("--eval-every", type=int, default=400)
     parser.add_argument("--save", type=str, default="qwen_pointer_adapter.safetensors")
     parser.add_argument("--resume", type=str, default=None, help="Resume adapter weights from safetensors")
@@ -130,8 +139,8 @@ def main() -> None:
         train_data = load_synthetic_examples("train", max_examples=512, k_slots=cfg.k_slots)
         val_data = load_synthetic_examples("eval", max_examples=40, k_slots=cfg.k_slots, seed=999)
     else:
-        print("Loading 6-dataset real-world mix (SQuAD v2 + HotpotQA + MS MARCO + CodeSearchNet + Dolly + SciQ)...")
-        train_data = (
+        print("Loading 6-dataset real-world mix + cross-domain abstentions + contradiction pairs...")
+        base_train = (
             load_squad_v2_examples("train", max_examples=args.squad_max, k_slots=cfg.k_slots)
             + load_hotpot_examples("train", max_examples=args.hotpot_max, k_slots=cfg.k_slots)
             + load_msmarco_examples("train", max_examples=args.msmarco_max, k_slots=cfg.k_slots)
@@ -139,13 +148,23 @@ def main() -> None:
             + load_dolly_examples("train", max_examples=args.dolly_max, k_slots=cfg.k_slots)
             + load_sciq_examples("train", max_examples=args.sciq_max, k_slots=cfg.k_slots)
         )
-        val_data = (
+        train_data = (
+            base_train
+            + make_cross_domain_abstentions(base_train, n_examples=args.abstain_max)
+            + make_contradiction_examples(base_train, n_examples=args.conflict_max)
+        )
+        base_val = (
             load_squad_v2_examples("validation", max_examples=25, k_slots=cfg.k_slots, seed=999)
             + load_hotpot_examples("validation", max_examples=20, k_slots=cfg.k_slots, seed=999)
             + load_msmarco_examples("validation", max_examples=25, k_slots=cfg.k_slots, seed=999)
             + load_codesearchnet_examples("validation", max_examples=25, k_slots=cfg.k_slots, seed=999)
             + load_dolly_examples("validation", max_examples=10, k_slots=cfg.k_slots, seed=999)
             + load_sciq_examples("validation", max_examples=10, k_slots=cfg.k_slots, seed=999)
+        )
+        val_data = (
+            base_val
+            + make_cross_domain_abstentions(base_val, n_examples=20, seed=999)
+            + make_contradiction_examples(base_val, n_examples=15, seed=999)
         )
         random.Random(999).shuffle(val_data)
 
