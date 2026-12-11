@@ -95,6 +95,7 @@ def evaluate(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-id", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
+    parser.add_argument("--cross-layers", type=str, default=None, help="Comma-separated layer indices for cross-attention")
     parser.add_argument("--steps", type=int, default=2000)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
@@ -118,7 +119,17 @@ def main() -> None:
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     print(f"Device: {device} | bf16={use_bf16}")
 
-    cfg = GraftConfig(model_id=args.model_id)
+    if args.cross_layers:
+        cross_layers = tuple(int(x.strip()) for x in args.cross_layers.split(",") if x.strip())
+    elif "1.5b" in args.model_id.lower():
+        cross_layers = (3, 8, 13, 18, 23, 27)
+    elif "3b" in args.model_id.lower():
+        cross_layers = (5, 11, 17, 23, 29, 35)
+    else:
+        cross_layers = GraftConfig.cross_attn_layers
+
+    cfg = GraftConfig(model_id=args.model_id, cross_attn_layers=cross_layers)
+    print(f"Config: model={cfg.model_id} | cross_layers={cfg.cross_attn_layers}")
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
     model = QwenPointerLM(cfg).to(device)
     if use_bf16:

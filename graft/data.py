@@ -501,7 +501,7 @@ def make_cross_domain_abstentions(
 
     for _ in range(n_examples):
         q_ex = rng.choice(pool)
-        if code_donors and rng.random() < 0.70:
+        if code_donors and rng.random() < 0.25:
             s_ex = rng.choice(code_donors)
         else:
             s_ex = rng.choice(pool)

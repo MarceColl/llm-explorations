@@ -9,6 +9,7 @@ from typing import Iterator
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM
 
@@ -27,8 +28,11 @@ class GraftConfig:
 
 
 def config_from_adapter(path: str | Path, base_cfg: GraftConfig = GraftConfig()) -> GraftConfig:
-    """Infer cross_attn_layers, span_layers, and lora_rank from a saved adapter file."""
+    """Infer model_id, cross_attn_layers, span_layers, and lora_rank from a saved adapter file."""
+    with safe_open(str(path), framework="pt") as f:
+        meta = f.metadata() or {}
     loaded = load_file(str(path))
+    model_id = meta.get("model_id", base_cfg.model_id)
     cross_idxs = sorted(
         {
             int(k.split(".")[1])
@@ -49,7 +53,7 @@ def config_from_adapter(path: str | Path, base_cfg: GraftConfig = GraftConfig())
     )
     k_slots = int(loaded["slot_id_emb.weight"].shape[0]) if "slot_id_emb.weight" in loaded else base_cfg.k_slots
     return GraftConfig(
-        model_id=base_cfg.model_id,
+        model_id=model_id,
         k_slots=k_slots,
         max_span_len=base_cfg.max_span_len,
         span_layers=lora_idxs[0] if lora_idxs else base_cfg.span_layers,
@@ -347,7 +351,7 @@ class QwenPointerLM(nn.Module):
             for name, param in self.named_parameters()
             if param.requires_grad
         }
-        save_file(state, str(path))
+        save_file(state, str(path), metadata={"model_id": self.cfg.model_id})
 
     def load_adapter(self, path: str | Path) -> None:
         loaded = load_file(str(path))
@@ -474,9 +478,10 @@ def generate_locate_read(
     *,
     max_new_tokens: int = 64,
     max_locate_tokens: int = 4,
+    max_candidates: int = 2,
     slots_override: tuple[Chunk, ...] | None = None,
 ) -> tuple[GraftAnswer, tuple[Chunk, ...]]:
-    """2-stage grounded decode: Stage 1 pointer-locates 1 slot (~2 tokens), Stage 2 exact-reads it via frozen base."""
+    """2-stage grounded decode: Stage 1 pointer-locates top candidate slots, Stage 2 exact-reads via frozen base."""
     model.eval()
     device = next(model.parameters()).device
     slots = slots_override if slots_override is not None else retrieve_chunks(index, question, k=model.cfg.k_slots)
@@ -486,64 +491,72 @@ def generate_locate_read(
     slot_ids, slot_mask = tokenize_slots(slots, tokenizer, model.cfg, device)
     mem, flat_valid, slot_keys, slot_valid = model.encode_slots(slot_ids, slot_mask)
 
-    # Stage 1: Locate exact slot via trained pointer head (typically 1-2 tokens).
+    # Stage 1: Locate exact slot(s) via trained pointer head (typically 1-2 tokens).
     prompt = format_prompt(question, tokenizer)
     seq = list(prompt)
-    cited_slot: int | None = None
+    candidate_slots: list[int] = []
     locate_steps = 0
     for _ in range(max_locate_tokens):
         x = torch.tensor([seq], dtype=torch.long, device=device)
         valid = torch.ones_like(x)
         logits = model.decode(x, valid, mem, flat_valid, slot_keys, slot_valid)
-        nxt = int(logits[0, -1].argmax().item())
+        last = logits[0, -1]
+        nxt = int(last.argmax().item())
         locate_steps += 1
         if nxt == tokenizer.eos_token_id:
             break
         if model.vocab_size <= nxt < model.vocab_size + len(slots):
-            cited_slot = nxt - model.vocab_size
+            cite_scores = last[model.vocab_size : model.vocab_size + len(slots)]
+            k_take = min(max_candidates, len(slots))
+            candidate_slots = [int(i) for i in torch.topk(cite_scores, k=k_take).indices.tolist()]
             break
         seq.append(nxt)
 
-    if cited_slot is None:
+    if not candidate_slots:
         return GraftAnswer("Not found in the provided files.", (), len(prompt), locate_steps), slots
 
-    # Stage 2: Exact causal read over ONLY the 1 cited chunk using unmodified frozen Qwen base.
-    chunk = slots[cited_slot]
-    ref = chunk.format_ref()
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "Extract the exact answer to the question using ONLY the provided snippet. "
-                "Reply with ONLY the exact value or concise phrase verbatim from the snippet. "
-                "If the snippet does not contain the answer, reply exactly: Not found."
-            ),
-        },
-        {
-            "role": "user",
-            "content": f"Snippet ({ref}):\n{chunk.text}\n\nQuestion: {question.strip()}",
-        },
-    ]
-    read_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    enc = tokenizer(read_prompt, return_tensors="pt").to(device)
-    prompt_len = int(enc["input_ids"].shape[1])
+    # Stage 2: Exact causal read over 1 cited chunk at a time using unmodified frozen Qwen base.
+    # Falls back to pointer candidate #2 only if Stage 2 explicitly rejects #1 with "Not found".
+    total_prompt = 0
+    total_gen = locate_steps
+    for slot_idx in candidate_slots:
+        chunk = slots[slot_idx]
+        ref = chunk.format_ref()
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Extract the exact answer to the question using ONLY the provided snippet. "
+                    "Reply with ONLY the exact value or concise phrase verbatim from the snippet. "
+                    "If the snippet does not contain the answer, reply exactly: Not found."
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"Snippet ({ref}):\n{chunk.text}\n\nQuestion: {question.strip()}",
+            },
+        ]
+        read_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        enc = tokenizer(read_prompt, return_tensors="pt").to(device)
+        prompt_len = int(enc["input_ids"].shape[1])
+        total_prompt += prompt_len
 
-    with model.base_only():
-        out_ids = model.base.generate(
-            **enc,
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            temperature=None,
-            top_p=None,
-            top_k=None,
-            pad_token_id=tokenizer.eos_token_id,
-        )
+        with model.base_only():
+            out_ids = model.base.generate(
+                **enc,
+                max_new_tokens=max_new_tokens,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                pad_token_id=tokenizer.eos_token_id,
+            )
 
-    gen_ids = out_ids[0, prompt_len:]
-    extracted = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
-    total_gen = locate_steps + int(gen_ids.shape[0])
+        gen_ids = out_ids[0, prompt_len:]
+        extracted = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+        total_gen += int(gen_ids.shape[0])
 
-    if not extracted or extracted.lower().startswith("not found"):
-        return GraftAnswer("Not found in the provided files.", (), prompt_len, total_gen), slots
+        if extracted and not extracted.lower().startswith("not found"):
+            return GraftAnswer(f"{ref} {extracted}", (ref,), total_prompt, total_gen), slots
 
-    return GraftAnswer(f"{ref} {extracted}", (ref,), prompt_len, total_gen), slots
+    return GraftAnswer("Not found in the provided files.", (), total_prompt, total_gen), slots
