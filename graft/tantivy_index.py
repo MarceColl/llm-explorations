@@ -91,14 +91,35 @@ class TantivyChunkIndex:
             return ()
         terms = [t for t in cleaned.split() if t.lower() not in _STOPWORDS]
         search_str = " ".join(terms) if terms else cleaned
-        parsed, _ = self._index.parse_query_lenient(
-            search_str,
-            ["context", "text"],
-            {"context": context_boost, "text": 1.0},
-        )
-        res = self._searcher.search(parsed, limit=k)
+        boosts = {"context": context_boost, "text": 1.0}
+
+        # Prefer chunks matching ALL content terms (AND), then backfill with OR if fewer than k hits.
+        hits: list[tuple[float, tantivy.DocAddress]] = []
+        seen: set[tuple[int, int]] = set()
+        if len(terms) >= 2:
+            and_q, _ = self._index.parse_query_lenient(
+                search_str, ["context", "text"], boosts, conjunction_by_default=True
+            )
+            for score, addr in self._searcher.search(and_q, limit=k).hits:
+                key = (addr.segment_ord, addr.doc)
+                if key not in seen:
+                    seen.add(key)
+                    hits.append((float(score), addr))
+
+        if len(hits) < k:
+            or_q, _ = self._index.parse_query_lenient(
+                search_str, ["context", "text"], boosts, conjunction_by_default=False
+            )
+            for score, addr in self._searcher.search(or_q, limit=k).hits:
+                key = (addr.segment_ord, addr.doc)
+                if key not in seen:
+                    seen.add(key)
+                    hits.append((float(score), addr))
+                    if len(hits) >= k:
+                        break
+
         out: list[tuple[Chunk, float]] = []
-        for score, addr in res.hits:
+        for score, addr in hits:
             doc = self._searcher.doc(addr)
             out.append(
                 (
@@ -109,7 +130,7 @@ class TantivyChunkIndex:
                         text=doc["text"][0],
                         context=doc["context"][0] if doc["context"] else "",
                     ),
-                    float(score),
+                    score,
                 )
             )
         return tuple(out)
