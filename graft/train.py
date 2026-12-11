@@ -92,6 +92,8 @@ def main() -> None:
     parser.add_argument("--hotpot-max", type=int, default=10000)
     parser.add_argument("--eval-every", type=int, default=400)
     parser.add_argument("--save", type=str, default="qwen_pointer_adapter.safetensors")
+    parser.add_argument("--resume", type=str, default=None, help="Resume adapter weights from safetensors")
+    parser.add_argument("--gate-lr-mult", type=float, default=15.0, help="LR multiplier for scalar cross-attn gates")
     parser.add_argument("--synthetic", action="store_true", help="Use fast synthetic data (no HF datasets download)")
     args = parser.parse_args()
 
@@ -107,6 +109,10 @@ def main() -> None:
         for p in model.parameters():
             if not p.requires_grad:
                 p.data = p.data.to(torch.bfloat16)
+
+    if args.resume:
+        model.load_adapter(args.resume)
+        print(f"Resumed adapter from {args.resume}")
 
     n_total = sum(p.numel() for p in model.parameters())
     n_train = sum(p.numel() for p in model.trainable_parameters())
@@ -129,7 +135,14 @@ def main() -> None:
 
     print(f"Loaded {len(train_data)} train examples | {len(val_data)} val examples")
 
-    optimizer = torch.optim.AdamW(model.trainable_parameters(), lr=args.lr, weight_decay=0.01)
+    gate_params = [p for n, p in model.named_parameters() if p.requires_grad and n.endswith(".gate")]
+    other_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.endswith(".gate")]
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": other_params, "lr": args.lr, "lr_mult": 1.0, "weight_decay": 0.01},
+            {"params": gate_params, "lr": args.lr * args.gate_lr_mult, "lr_mult": args.gate_lr_mult, "weight_decay": 0.0},
+        ]
+    )
     rng = random.Random(42)
     warmup = min(100, max(10, args.steps // 10))
     t0 = time.perf_counter()
@@ -143,7 +156,7 @@ def main() -> None:
             prog = (step - warmup) / max(args.steps - warmup, 1)
             lr = args.lr * (0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog)))
         for pg in optimizer.param_groups:
-            pg["lr"] = lr
+            pg["lr"] = lr * pg["lr_mult"]
 
         optimizer.zero_grad(set_to_none=True)
         step_loss = 0.0
