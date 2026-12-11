@@ -95,6 +95,7 @@ class ExtractedOption:
     pointer_prob: float
     read_prob: float
     min_token_prob: float
+    excerpt: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -773,7 +774,7 @@ def _read_single_candidate(
         cleaned = cleaned[1:-1].strip()
     if not cleaned or cleaned.lower().startswith("not found"):
         return None, plen, glen
-    return ExtractedOption(cand.citation, cleaned, cand.pointer_prob, r_prob, min_p), plen, glen
+    return ExtractedOption(cand.citation, cleaned, cand.pointer_prob, r_prob, min_p, cand.chunk.text), plen, glen
 
 
 @torch.no_grad()

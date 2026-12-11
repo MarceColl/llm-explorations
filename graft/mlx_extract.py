@@ -724,6 +724,7 @@ def extract_mlx(
             ExtractionOption(
                 value=pv, raw_text=txt, citation=cand.citation, status=ps,
                 pointer_prob=cand.pointer_prob, read_prob=r_prob, min_token_prob=min_p,
+                excerpt=cand.chunk.text,
             )
             for cand, txt, r_prob, min_p in vp
             for pv, ps in (parse_value(f"{cand.citation} {txt}", (cand.citation,), spec.type, default=spec.default),)

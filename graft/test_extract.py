@@ -10,6 +10,8 @@ from graft.extract import (
     FieldExtraction,
     FieldSpec,
     compute_term_coverage,
+    find_answer_sentence,
+    format_highlighted_excerpt,
     parse_value,
     schema_from_raw,
     strip_citations,
@@ -177,6 +179,19 @@ class TestExtractParsers(unittest.TestCase):
         py = "class LimitingStateMachine:\n    def check(self):\n        return True\n"
         p_chunks = chunk_file("state.py", py, lines_per_chunk=2, stride=2)
         self.assertEqual(p_chunks[-1].context, "class LimitingStateMachine")
+
+    def test_deterministic_sentence_highlight(self) -> None:
+        excerpt = (
+            "Barcelona is a city on the northeastern coast of Spain. "
+            "It has a population of 1.6 million within city limits. "
+            "Its municipal area is 102.2 square kilometers."
+        )
+        self.assertEqual(
+            find_answer_sentence(excerpt, "102.2"),
+            "Its municipal area is 102.2 square kilometers.",
+        )
+        rendered = format_highlighted_excerpt(excerpt, "102.2", ansi=False)
+        self.assertIn(">>> Its municipal area is [102.2] square kilometers. <<<", rendered)
 
 
 if __name__ == "__main__":

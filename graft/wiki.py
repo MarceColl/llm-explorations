@@ -12,7 +12,7 @@ from typing import Iterator
 import pyarrow.parquet as pq
 
 from graft.chunker import Chunk
-from graft.extract import FieldSpec
+from graft.extract import FieldSpec, format_highlighted_excerpt
 from graft.tantivy_index import TantivyChunkIndex
 
 WIKI_SHARD_URL = "https://huggingface.co/api/datasets/wikimedia/wikipedia/parquet/20231101.en/train/0.parquet"
@@ -183,8 +183,16 @@ def main() -> None:
         print(f"A> {f.raw_text}")
         print(
             f"   (status={f.status}, conf={f.confidence:.2f}, rel={f.bm25_score:.2f}, "
-            f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)\n"
+            f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)"
         )
+        use_ansi = sys.stdout.isatty()
+        for opt in f.options:
+            if opt.excerpt:
+                rendered = format_highlighted_excerpt(opt.excerpt, opt.raw_text, ansi=use_ansi)
+                print(f"   --- {opt.citation} ---")
+                for line in rendered.splitlines():
+                    print(f"   | {line}")
+        print()
 
 
 if __name__ == "__main__":

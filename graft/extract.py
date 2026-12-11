@@ -79,6 +79,7 @@ class ExtractionOption:
     pointer_prob: float
     read_prob: float
     min_token_prob: float
+    excerpt: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +142,7 @@ class ExtractionResult:
                             "pointer_prob": round(o.pointer_prob, 4),
                             "read_prob": round(o.read_prob, 4),
                             "min_token_prob": round(o.min_token_prob, 4),
+                            **({"excerpt": o.excerpt} if o.excerpt else {}),
                         }
                         for o in f.options
                     ],
@@ -172,6 +174,82 @@ def strip_citations(raw_text: str, citations: Sequence[str] = ()) -> str:
         cleaned = cleaned.replace(cite, " ")
     cleaned = _CITE_TAG_RE.sub(" ", cleaned)
     return " ".join(cleaned.split()).strip()
+
+
+_SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def find_answer_sentence(excerpt: str, answer: str) -> str | None:
+    """Deterministically locate the sentence in `excerpt` that contains `answer`."""
+    ans = strip_citations(answer).strip(" .,:;\"'`")
+    if not excerpt.strip() or not ans:
+        return None
+    sents = [s.strip() for s in _SENT_SPLIT_RE.split(excerpt.strip()) if s.strip()]
+    if not sents:
+        return None
+
+    ans_lower = ans.lower()
+    for s in sents:
+        if ans_lower in s.lower():
+            return s
+
+    # Fallback: rank sentences by content-token + digit overlap with the answer.
+    ans_tokens = {t for t in _terms(ans) if t not in _STOPWORDS}
+    if not ans_tokens:
+        return None
+    best_sent: str | None = None
+    best_score = 0.0
+    for s in sents:
+        s_tokens = set(_terms(s))
+        overlap = ans_tokens & s_tokens
+        if not overlap:
+            continue
+        score = sum(2.0 if t.isdigit() else 1.0 for t in overlap) / sum(
+            2.0 if t.isdigit() else 1.0 for t in ans_tokens
+        )
+        if score > best_score:
+            best_score = score
+            best_sent = s
+    return best_sent if best_score >= 0.45 else None
+
+
+def format_highlighted_excerpt(excerpt: str, answer: str, *, ansi: bool = True) -> str:
+    """Render `excerpt` with the matched sentence (and exact answer span) highlighted deterministically."""
+    target = find_answer_sentence(excerpt, answer)
+    ans = strip_citations(answer).strip(" .,:;\"'`")
+    if not target:
+        return excerpt
+
+    if ansi:
+        dim, yellow, green, reset = "\033[2m", "\033[1;33m", "\033[1;92m", "\033[0m"
+    else:
+        dim, yellow, green, reset = "", ">>> ", "", " <<<"
+
+    highlighted_sent = target
+    if ans:
+        m = re.search(re.escape(ans), target, flags=re.IGNORECASE)
+        if m:
+            if ansi:
+                highlighted_sent = (
+                    target[: m.start()] + green + target[m.start() : m.end()] + reset + yellow + target[m.end() :]
+                )
+            else:
+                highlighted_sent = target[: m.start()] + "[" + target[m.start() : m.end()] + "]" + target[m.end() :]
+
+    idx = excerpt.find(target)
+    if idx < 0:
+        return excerpt
+    before = excerpt[:idx]
+    after = excerpt[idx + len(target) :]
+    if ansi:
+        parts = []
+        if before:
+            parts.append(f"{dim}{before}{reset}")
+        parts.append(f"{yellow}{highlighted_sent}{reset}")
+        if after:
+            parts.append(f"{dim}{after}{reset}")
+        return "".join(parts)
+    return f"{before}{yellow}{highlighted_sent}{reset}{after}"
 
 
 def parse_value(
@@ -325,6 +403,7 @@ def extract(
                     pointer_prob=o.pointer_prob,
                     read_prob=o.read_prob,
                     min_token_prob=o.min_token_prob,
+                    excerpt=o.excerpt,
                 )
                 for o in jr.options
                 for pv, ps in (parse_value(f"{o.citation} {o.raw_answer}", (o.citation,), spec.type, default=spec.default),)
