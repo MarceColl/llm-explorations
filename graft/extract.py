@@ -252,6 +252,47 @@ def format_highlighted_excerpt(excerpt: str, answer: str, *, ansi: bool = True) 
     return f"{before}{yellow}{highlighted_sent}{reset}{after}"
 
 
+def format_repl_answer(
+    f: FieldExtraction,
+    *,
+    compact: bool = False,
+    ansi: bool = True,
+) -> str:
+    """Format a FieldExtraction for interactive terminal REPL display."""
+    red = "\033[1;31m" if ansi else ""
+    purple = "\033[35m" if ansi else ""
+    dim = "\033[2m" if ansi else ""
+    reset = "\033[0m" if ansi else ""
+
+    lines: list[str] = []
+    if f.status == "not_found":
+        ans_display = f"{red}NOT FOUND{reset}" if compact else (f.raw_text or "Not found.")
+    else:
+        ans_display = f.raw_text
+    lines.append(f"A> {ans_display}")
+
+    total_ms = f.read_ms + f.gen_ms
+    total_str = f"{total_ms / 1000:.2f}s" if total_ms >= 1000 else f"{total_ms:.0f}ms"
+    if compact:
+        lines.append(f"   {purple}conf {f.confidence * 100:.0f}% · {total_str}{reset}")
+    else:
+        lines.append(
+            f"   (status={f.status}, conf={f.confidence:.2f}, rel={f.bm25_score:.2f}, "
+            f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)"
+        )
+
+    if f.reason:
+        lines.append(f"   {red}conflict:{reset} {f.reason}")
+
+    for opt in f.options:
+        if opt.excerpt:
+            rendered = format_highlighted_excerpt(opt.excerpt, opt.raw_text, ansi=ansi)
+            lines.append(f"   {dim}--- {opt.citation} ---{reset}")
+            for line in rendered.splitlines():
+                lines.append(f"   {dim}|{reset} {line}")
+    return "\n".join(lines)
+
+
 def parse_value(
     raw_text: str,
     citations: Sequence[str],

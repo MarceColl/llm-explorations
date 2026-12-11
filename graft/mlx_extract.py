@@ -26,7 +26,7 @@ from graft.extract import (
     FieldExtraction,
     FieldSpec,
     compute_term_coverage,
-    format_highlighted_excerpt,
+    format_repl_answer,
     load_schema,
     parse_value,
 )
@@ -780,6 +780,7 @@ def main() -> None:
     parser.add_argument("--min-coverage", type=float, default=0.0)
     parser.add_argument("--data-only", action="store_true")
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--compact", action="store_true", help="Clean REPL output (red NOT FOUND + purple conf & total time)")
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -827,19 +828,7 @@ def main() -> None:
                 corpus_bytes=total_bytes,
             )
             f = res.fields[0]
-            print(f"A> {f.raw_text}")
-            print(
-                f"   (status={f.status}, conf={f.confidence:.2f}, rel={f.bm25_score:.2f}, "
-                f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)"
-            )
-            if f.reason:
-                print(f"   conflict: {f.reason}")
-            for opt in f.options:
-                if opt.excerpt:
-                    rendered = format_highlighted_excerpt(opt.excerpt, opt.raw_text, ansi=use_ansi)
-                    print(f"   --- {opt.citation} ---")
-                    for line in rendered.splitlines():
-                        print(f"   | {line}")
+            print(format_repl_answer(f, compact=args.compact, ansi=use_ansi))
             print()
         return
 

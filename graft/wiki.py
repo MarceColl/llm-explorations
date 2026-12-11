@@ -12,7 +12,7 @@ from typing import Iterator
 import pyarrow.parquet as pq
 
 from graft.chunker import Chunk
-from graft.extract import FieldSpec, format_highlighted_excerpt
+from graft.extract import FieldSpec, format_repl_answer
 from graft.tantivy_index import TantivyChunkIndex
 
 WIKI_SHARD_URL = "https://huggingface.co/api/datasets/wikimedia/wikipedia/parquet/20231101.en/train/0.parquet"
@@ -125,6 +125,7 @@ def main() -> None:
     parser.add_argument("--rerank", action="store_true", help="Enable Qwen3-Reranker-0.6B (top-16 -> top-8)")
     parser.add_argument("--min-relevance", type=float, default=0.50, help="Reranker relevance floor (0.0-1.0)")
     parser.add_argument("--check-conflicts", action="store_true", help="Enable cross-article conflict checking")
+    parser.add_argument("--compact", action="store_true", help="Clean REPL output (red NOT FOUND + purple conf & total time)")
     args = parser.parse_args()
 
     if args.build:
@@ -180,18 +181,7 @@ def main() -> None:
             min_coverage=0.0 if args.rerank else 0.4,
         )
         f = res.fields[0]
-        print(f"A> {f.raw_text}")
-        print(
-            f"   (status={f.status}, conf={f.confidence:.2f}, rel={f.bm25_score:.2f}, "
-            f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)"
-        )
-        use_ansi = sys.stdout.isatty()
-        for opt in f.options:
-            if opt.excerpt:
-                rendered = format_highlighted_excerpt(opt.excerpt, opt.raw_text, ansi=use_ansi)
-                print(f"   --- {opt.citation} ---")
-                for line in rendered.splitlines():
-                    print(f"   | {line}")
+        print(format_repl_answer(f, compact=args.compact, ansi=sys.stdout.isatty()))
         print()
 
 
