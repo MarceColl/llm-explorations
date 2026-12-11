@@ -5,11 +5,109 @@ import math
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Sequence
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _SENT_RE = re.compile(r"(?<=[.!?])\s+")
+_HTML_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+_HTML_BLOCK_TAGS = frozenset(
+    {
+        "address", "article", "aside", "blockquote", "br", "caption", "div", "dl",
+        "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6",
+        "header", "hr", "li", "main", "nav", "ol", "p", "pre", "section",
+        "table", "title", "tr", "ul",
+    }
+)
+_HTML_PAIR_SEP_TAGS = frozenset({"dt", "th"})
+_HTML_END_ONLY_BLOCK_TAGS = frozenset({"dd"})
+
+
+class _LineHTMLTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._cur_parts: list[str] = []
+        self._cur_line: int | None = None
+        self.lines: list[tuple[int, str]] = []
+
+    def _flush(self) -> None:
+        text = " ".join(" ".join(self._cur_parts).split()).strip()
+        if text and self._cur_line is not None:
+            self.lines.append((self._cur_line, text))
+        self._cur_parts.clear()
+        self._cur_line = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in _HTML_SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth == 0 and t in _HTML_BLOCK_TAGS:
+            self._flush()
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _HTML_SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if t in _HTML_PAIR_SEP_TAGS and self._cur_parts:
+            self._cur_parts.append(":")
+        elif t in _HTML_BLOCK_TAGS or t in _HTML_END_ONLY_BLOCK_TAGS:
+            self._flush()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        cleaned = " ".join(data.split())
+        if not cleaned:
+            return
+        if self._cur_line is None:
+            self._cur_line = self.getpos()[0]
+        self._cur_parts.append(cleaned)
+
+    def finish(self) -> list[tuple[int, str]]:
+        self._flush()
+        return self.lines
+
+
+def chunk_html(
+    file: str,
+    content: str,
+    *,
+    lines_per_chunk: int = 6,
+    stride: int = 4,
+) -> list[Chunk]:
+    """Strip HTML tags/scripts/styles into clean text chunks with exact original HTML line numbers."""
+    parser = _LineHTMLTextExtractor()
+    parser.feed(content)
+    parser.close()
+    extracted = parser.finish()
+    if not extracted:
+        return []
+    chunks: list[Chunk] = []
+    n = len(extracted)
+    i = 0
+    while i < n:
+        end = min(i + lines_per_chunk, n)
+        window = extracted[i:end]
+        body = "\n".join(text for _, text in window).strip()
+        if body:
+            chunks.append(
+                Chunk(
+                    file=file,
+                    line_start=window[0][0],
+                    line_end=window[-1][0],
+                    text=body,
+                )
+            )
+        if end == n:
+            break
+        i += stride
+    return chunks
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +142,8 @@ def chunk_file(
     lines_per_chunk: int = 6,
     stride: int = 4,
 ) -> list[Chunk]:
+    if file.lower().endswith((".html", ".htm")):
+        return chunk_html(file, content, lines_per_chunk=lines_per_chunk, stride=stride)
     raw_lines = content.splitlines()
     if not raw_lines:
         return []
@@ -76,7 +176,15 @@ def load_directory_chunks(
     stride: int = 4,
     max_file_bytes: int = 512_000,
 ) -> tuple[list[Chunk], int, int]:
-    """Read a real folder into chunks. Returns (chunks, n_files, total_bytes)."""
+    """Read a real folder (or single file) into chunks. Returns (chunks, n_files, total_bytes)."""
+    if root.is_file():
+        content = root.read_text(encoding="utf-8")
+        return (
+            chunk_file(root.name, content, lines_per_chunk=lines_per_chunk, stride=stride),
+            1,
+            root.stat().st_size,
+        )
+
     chunks: list[Chunk] = []
     n_files = 0
     total_bytes = 0

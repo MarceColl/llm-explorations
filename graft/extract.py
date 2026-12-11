@@ -20,11 +20,11 @@ ExtractionStatus = Literal["ok", "not_found", "parse_error"]
 _VALID_TYPES: frozenset[str] = frozenset({"str", "int", "float", "bool", "list[str]"})
 _CITE_TAG_RE = re.compile(r"\[[^\[\]\s]+:\d+(?:-\d+)?\]")
 _INT_RE = re.compile(
-    r"(?<![a-zA-Z0-9_.-])(-?\d+(?:,\d{3})*)(?!\.\d)(?:(?=[/\s,;:.)%]|$)|(?=(?:ms|s|rps|kb|mb|gb|tb)\b))",
+    r"(?<![a-zA-Z0-9_.-])(-?\d+(?:,\d{3})*)(?!\.\d)(?:(?=[/\s,;:.)%-]|$)|(?=(?:ms|s|rps|kb|mb|gb|tb)\b))",
     re.IGNORECASE,
 )
 _FLOAT_RE = re.compile(
-    r"(?<![a-zA-Z0-9_.-])(-?\d+(?:,\d{3})*(?:\.\d+)?)(?:(?=[/\s,;:.)%]|$)|(?=(?:ms|s|rps|kb|mb|gb|tb)\b))",
+    r"(?<![a-zA-Z0-9_.-])(-?\d+(?:,\d{3})*(?:\.\d+)?)(?:(?=[/\s,;:.)%-]|$)|(?=(?:ms|s|rps|kb|mb|gb|tb)\b))",
     re.IGNORECASE,
 )
 _LIST_SPLIT_RE = re.compile(r"(?:\s*(?:,|;|\band\b)\s*|\n+\s*(?:[-*•]\s*)?)")

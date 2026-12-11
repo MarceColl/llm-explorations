@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 
-from graft.chunker import Chunk, build_chunk_index, retrieve_scored_chunks
+from graft.chunker import Chunk, build_chunk_index, chunk_file, retrieve_scored_chunks
 from graft.extract import (
     ExtractionResult,
     FieldExtraction,
@@ -104,6 +104,33 @@ class TestExtractParsers(unittest.TestCase):
         self.assertEqual(compute_term_coverage("What is the stripe rate limit?", slots), 1.0)
         self.assertAlmostEqual(compute_term_coverage("What is the mars colony tax rate?", slots), 0.25)
         self.assertEqual(compute_term_coverage("Who is sexy?", slots), 0.0)
+
+    def test_html_chunking_preserves_lines_and_strips_noise(self) -> None:
+        html = """<!doctype html>
+<html>
+<head>
+  <style>.price { color: red; }</style>
+  <script>window.__DATA__ = {"fake_price": 999999};</script>
+</head>
+<body>
+  <div class="price-card"><span>Price:</span> <span>$485,000</span></div>
+  <table>
+    <tr><th>Year Built</th><td>1998</td></tr>
+    <tr><th>HOA Fee</th><td>$245/mo</td></tr>
+  </table>
+</body>
+</html>"""
+        chunks = chunk_file("house.html", html, lines_per_chunk=4, stride=4)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0].line_start, 8)
+        self.assertEqual(chunks[0].line_end, 11)
+        self.assertNotIn("999999", chunks[0].text)
+        self.assertNotIn("color: red", chunks[0].text)
+        self.assertIn("$485,000", chunks[0].text)
+        self.assertIn("Year Built : 1998", chunks[0].text)
+        self.assertEqual(parse_value("[house.html:8] $485,000", ("[house.html:8]",), "int"), (485000, "ok"))
+        self.assertEqual(parse_value("[house.html:11] $245/mo", ("[house.html:11]",), "int"), (245, "ok"))
+        self.assertEqual(parse_value("[house.html:9] 4-bedroom", ("[house.html:9]",), "int"), (4, "ok"))
 
 
 if __name__ == "__main__":
