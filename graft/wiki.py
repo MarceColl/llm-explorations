@@ -122,6 +122,8 @@ def main() -> None:
     parser.add_argument("--build", action="store_true", help="Download & build top-N English Wikipedia Tantivy index")
     parser.add_argument("--articles", type=int, default=30_000, help="Number of richest English Wikipedia articles to index")
     parser.add_argument("--adapter", type=Path, default=None, help="Pointer adapter .safetensors for interactive Q&A")
+    parser.add_argument("--rerank", action="store_true", help="Enable Qwen3-Reranker-0.6B (top-16 -> top-8)")
+    parser.add_argument("--min-relevance", type=float, default=0.50, help="Reranker relevance floor (0.0-1.0)")
     parser.add_argument("--check-conflicts", action="store_true", help="Enable cross-article conflict checking")
     args = parser.parse_args()
 
@@ -148,8 +150,18 @@ def main() -> None:
 
     t0 = time.perf_counter()
     engine = MLXPointerEngine(args.adapter)
-    print(f"Loaded MLX 4-bit {engine.mlx_model_id} in {(time.perf_counter() - t0) * 1000:.0f}ms\n", file=sys.stderr)
-    print("Type a Wikipedia question (empty line or Ctrl-D to quit).\n")
+    print(f"Loaded MLX 4-bit {engine.mlx_model_id} in {(time.perf_counter() - t0) * 1000:.0f}ms", file=sys.stderr)
+
+    active_index: object = index
+    if args.rerank:
+        from graft.mlx_rerank import MLXReranker, RerankedIndex
+
+        t0 = time.perf_counter()
+        reranker = MLXReranker()
+        active_index = RerankedIndex(index, reranker, fetch_k=16, min_relevance=args.min_relevance)
+        print(f"Loaded {reranker.model_id} in {(time.perf_counter() - t0) * 1000:.0f}ms (top-16 -> top-8, min_rel={args.min_relevance})", file=sys.stderr)
+
+    print("\nType a Wikipedia question (empty line or Ctrl-D to quit).\n")
 
     while True:
         try:
@@ -160,14 +172,19 @@ def main() -> None:
             break
         res = extract_mlx(
             engine,
-            index,
+            active_index,
             (FieldSpec("answer", q, "str"),),
+            top_k=8 if args.rerank else 3,
+            use_rerank_scores=args.rerank,
             check_conflicts=args.check_conflicts,
-            min_coverage=0.4,
+            min_coverage=0.0 if args.rerank else 0.4,
         )
         f = res.fields[0]
         print(f"A> {f.raw_text}")
-        print(f"   (status={f.status}, conf={f.confidence:.2f}, tantivy={f.read_ms:.2f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)\n")
+        print(
+            f"   (status={f.status}, conf={f.confidence:.2f}, rel={f.bm25_score:.2f}, "
+            f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)\n"
+        )
 
 
 if __name__ == "__main__":

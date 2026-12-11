@@ -555,6 +555,7 @@ def extract_mlx(
     schema: Sequence[FieldSpec],
     *,
     top_k: int = 3,
+    use_rerank_scores: bool = False,
     check_conflicts: bool = True,
     conflict_threshold: float = 0.5,
     max_new_tokens: int = 64,
@@ -569,9 +570,10 @@ def extract_mlx(
     bm25_scores = [0.0] * n
     coverages = [0.0] * n
     slots_all: list[tuple[Chunk, ...]] = [() for _ in range(n)]
+    scores_all: list[tuple[float, ...]] = [() for _ in range(n)]
     active_idxs: list[int] = []
 
-    # Step 0: Fast CPU BM25 (Python ChunkIndex or Rust TantivyChunkIndex) + lexical coverage gate
+    # Step 0: Fast CPU BM25 (or RerankedIndex) + lexical coverage gate
     for i, spec in enumerate(schema):
         t0 = time.perf_counter()
         if hasattr(index, "retrieve_scored_chunks"):
@@ -580,25 +582,43 @@ def extract_mlx(
             scored = retrieve_scored_chunks(index, spec.query, k=engine.k_slots)
         read_ms_list[i] = (time.perf_counter() - t0) * 1000
         slots = tuple(c for c, _ in scored)
-        top_score = scored[0][1] if scored else 0.0
+        sc_vals = tuple(float(s) for _, s in scored)
+        top_score = sc_vals[0] if sc_vals else 0.0
         cov = compute_term_coverage(spec.query, slots)
         bm25_scores[i] = top_score
         coverages[i] = cov
         slots_all[i] = slots
+        scores_all[i] = sc_vals
         if scored and top_score >= max(min_score, spec.min_score) and cov >= max(min_coverage, spec.min_coverage):
             active_idxs.append(i)
 
-    # Step 1: ONE batched Stage-1 locate call for ALL active fields (with cached SpanEncoder!)
+    # Step 1: Locate candidates (either directly from cross-encoder reranker scores OR batched Stage-1 pointer)
     t_gen0 = time.perf_counter()
     located_map: dict[int, MLXLocatedSlots] = {}
     if active_idxs:
-        located_list = engine.locate_batch(
-            [schema[i].query for i in active_idxs],
-            [slots_all[i] for i in active_idxs],
-            top_k=top_k,
-        )
-        for i, loc in zip(active_idxs, located_list):
-            located_map[i] = loc
+        if use_rerank_scores:
+            for i in active_idxs:
+                slots = slots_all[i]
+                scs = scores_all[i]
+                picked = list(range(min(top_k, len(slots))))
+                if len(picked) >= 2 and len({slots[j].file for j in picked}) == 1:
+                    main_file = slots[picked[0]].file
+                    alt = next((j for j in range(len(picked), len(slots)) if slots[j].file != main_file), None)
+                    if alt is not None:
+                        picked[-1] = alt
+                cands = tuple(
+                    MLXSlotCandidate(j, slots[j], slots[j].format_ref(), scs[j])
+                    for j in picked
+                )
+                located_map[i] = MLXLocatedSlots(cands, max(0.0, 1.0 - scs[0]), 0)
+        else:
+            located_list = engine.locate_batch(
+                [schema[i].query for i in active_idxs],
+                [slots_all[i] for i in active_idxs],
+                top_k=top_k,
+            )
+            for i, loc in zip(active_idxs, located_list):
+                located_map[i] = loc
 
     # Step 2: Batched Stage-2 Exact Read rounds across ALL active fields simultaneously
     # Maintain per-field valid (candidate, raw_text, read_prob, min_tok_prob) pairs
@@ -749,6 +769,8 @@ def main() -> None:
     parser.add_argument("--lines-per-chunk", type=int, default=8)
     parser.add_argument("--stride", type=int, default=6)
     parser.add_argument("--top-k", type=int, default=3)
+    parser.add_argument("--rerank", action="store_true", help="Enable Qwen3-Reranker-0.6B (top-16 -> top-8)")
+    parser.add_argument("--min-relevance", type=float, default=0.50, help="Reranker relevance floor (0.0-1.0)")
     parser.add_argument("--no-check-conflicts", action="store_true")
     parser.add_argument("--conflict-threshold", type=float, default=0.5)
     parser.add_argument("--max-new-tokens", type=int, default=64)
@@ -770,16 +792,26 @@ def main() -> None:
     index = build_chunk_index(chunks)
     print(f"Indexed {n_files} files | {len(index.chunks)} chunks | {total_bytes:,}B in {(time.perf_counter()-t0)*1000:.1f}ms", file=sys.stderr)
 
+    active_index: Any = index
+    if args.rerank:
+        from graft.mlx_rerank import MLXReranker, RerankedIndex
+
+        t0 = time.perf_counter()
+        reranker = MLXReranker()
+        active_index = RerankedIndex(index, reranker, fetch_k=16, min_relevance=args.min_relevance)
+        print(f"Loaded {reranker.model_id} in {(time.perf_counter()-t0)*1000:.0f}ms", file=sys.stderr)
+
     result = extract_mlx(
         engine,
-        index,
+        active_index,
         schema,
-        top_k=args.top_k,
+        top_k=8 if args.rerank else args.top_k,
+        use_rerank_scores=args.rerank,
         check_conflicts=not args.no_check_conflicts,
         conflict_threshold=args.conflict_threshold,
         max_new_tokens=args.max_new_tokens,
         min_score=args.min_score,
-        min_coverage=args.min_coverage,
+        min_coverage=0.0 if args.rerank else args.min_coverage,
         corpus_files=n_files,
         corpus_bytes=total_bytes,
     )
