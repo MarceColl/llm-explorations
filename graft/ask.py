@@ -8,7 +8,7 @@ import torch
 from transformers import AutoTokenizer
 
 from graft.chunker import build_chunk_index, load_directory_chunks, retrieve_chunks
-from graft.model import GraftConfig, QwenPointerLM, generate_graft
+from graft.model import GraftConfig, QwenPointerLM, config_from_adapter, generate_graft
 
 
 def _pick_device() -> torch.device:
@@ -24,15 +24,15 @@ def main() -> None:
     parser.add_argument("--dir", type=Path, required=True, help="Folder of markdown/code/text files")
     parser.add_argument("--adapter", type=Path, default=Path("qwen_pointer_adapter.safetensors"))
     parser.add_argument("--model-id", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
-    parser.add_argument("--lines-per-chunk", type=int, default=12)
-    parser.add_argument("--stride", type=int, default=8)
+    parser.add_argument("--lines-per-chunk", type=int, default=8)
+    parser.add_argument("--stride", type=int, default=6)
     args = parser.parse_args()
 
     device = _pick_device()
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
     print(f"Loading {args.model_id} + {args.adapter} on {device}...")
 
-    cfg = GraftConfig(model_id=args.model_id)
+    cfg = config_from_adapter(args.adapter, GraftConfig(model_id=args.model_id))
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
     model = QwenPointerLM(cfg).to(device=device, dtype=dtype)
     model.load_adapter(args.adapter)

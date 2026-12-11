@@ -17,12 +17,44 @@ from graft.chunker import Chunk, ChunkIndex, retrieve_chunks
 class GraftConfig:
     model_id: str = "Qwen/Qwen2.5-0.5B-Instruct"
     k_slots: int = 8
-    max_span_len: int = 160
-    span_layers: int = 4
-    # Layers 0-8 understand the query cleanly; 9-22 read from the locked slot; 23 smooths final output.
-    cross_attn_layers: tuple[int, ...] = (9, 12, 15, 18, 20, 22)
+    max_span_len: int = 128
+    span_layers: int = 2
+    cross_attn_layers: tuple[int, ...] = (3, 7, 11, 15, 19, 23)
     lora_rank: int = 8
     lora_alpha: float = 16.0
+
+
+def config_from_adapter(path: str | Path, base_cfg: GraftConfig = GraftConfig()) -> GraftConfig:
+    """Infer cross_attn_layers, span_layers, and lora_rank from a saved adapter file."""
+    loaded = load_file(str(path))
+    cross_idxs = sorted(
+        {
+            int(k.split(".")[1])
+            for k in loaded
+            if k.startswith("cross_layers.")
+        }
+    )
+    lora_idxs = sorted(
+        {
+            int(k.split(".")[3])
+            for k in loaded
+            if k.startswith("base.model.layers.") and ".lora_a." in k
+        }
+    )
+    lora_rank = next(
+        (t.shape[0] for k, t in loaded.items() if k.endswith(".lora_a.weight")),
+        0,
+    )
+    k_slots = int(loaded["slot_id_emb.weight"].shape[0]) if "slot_id_emb.weight" in loaded else base_cfg.k_slots
+    return GraftConfig(
+        model_id=base_cfg.model_id,
+        k_slots=k_slots,
+        max_span_len=base_cfg.max_span_len,
+        span_layers=lora_idxs[0] if lora_idxs else base_cfg.span_layers,
+        cross_attn_layers=tuple(cross_idxs) if cross_idxs else base_cfg.cross_attn_layers,
+        lora_rank=lora_rank,
+        lora_alpha=base_cfg.lora_alpha,
+    )
 
 
 @dataclass(frozen=True, slots=True)
