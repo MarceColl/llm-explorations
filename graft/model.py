@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import math
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 
 import torch
 import torch.nn as nn
@@ -69,6 +70,42 @@ class GraftAnswer:
     citations: tuple[str, ...]
     prompt_tokens: int
     generated_tokens: int
+
+
+@dataclass(frozen=True, slots=True)
+class SlotCandidate:
+    slot_idx: int
+    chunk: Chunk
+    citation: str
+    pointer_prob: float
+
+
+@dataclass(frozen=True, slots=True)
+class LocatedSlots:
+    candidates: tuple[SlotCandidate, ...]
+    p_abstain: float
+    prompt_tokens: int
+    locate_steps: int
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractedOption:
+    citation: str
+    raw_answer: str
+    pointer_prob: float
+    read_prob: float
+    min_token_prob: float
+
+
+@dataclass(frozen=True, slots=True)
+class JointReadResult:
+    answer: GraftAnswer
+    status: Literal["ok", "not_found", "conflict"]
+    confidence: float
+    conflict_prob: float
+    p_abstain: float
+    options: tuple[ExtractedOption, ...]
+    reason: str = ""
 
 
 class RMSNorm(nn.Module):
@@ -560,3 +597,302 @@ def generate_locate_read(
             return GraftAnswer(f"{ref} {extracted}", (ref,), total_prompt, total_gen), slots
 
     return GraftAnswer("Not found in the provided files.", (), total_prompt, total_gen), slots
+
+
+_SNIPPET_TAG_RE = re.compile(r"^\s*\[?S(\d+)\]?:?\s*", re.IGNORECASE)
+
+
+def _base_generate_with_probs(
+    model: QwenPointerLM,
+    tokenizer,
+    messages: list[dict[str, str]],
+    device: torch.device,
+    max_new_tokens: int = 64,
+) -> tuple[str, float, float, int, int]:
+    """Run frozen base Qwen with KV cache and return (text, geom_mean_prob, min_tok_prob, prompt_len, gen_len)."""
+    read_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    enc = tokenizer(read_prompt, return_tensors="pt").to(device)
+    prompt_len = int(enc["input_ids"].shape[1])
+
+    with model.base_only():
+        out = model.base.generate(
+            **enc,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            pad_token_id=tokenizer.eos_token_id,
+            output_scores=True,
+            return_dict_in_generate=True,
+        )
+
+    gen_ids = out.sequences[0, prompt_len:]
+    eos_id = tokenizer.eos_token_id
+    tok_probs: list[float] = []
+    for step_idx, step_scores in enumerate(out.scores):
+        if step_idx >= len(gen_ids):
+            break
+        tid = int(gen_ids[step_idx].item())
+        if tid == eos_id:
+            break
+        p = float(F.softmax(step_scores[0].float(), dim=-1)[tid].item())
+        tok_probs.append(max(p, 1e-12))
+
+    if tok_probs:
+        geom_mean = math.exp(sum(math.log(p) for p in tok_probs) / len(tok_probs))
+        min_prob = min(tok_probs)
+    else:
+        geom_mean = 0.0
+        min_prob = 0.0
+
+    text = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+    return text, geom_mean, min_prob, prompt_len, int(gen_ids.shape[0])
+
+
+def _base_yes_no_prob(
+    model: QwenPointerLM,
+    tokenizer,
+    messages: list[dict[str, str]],
+    device: torch.device,
+) -> tuple[float, int]:
+    """Single forward pass on frozen base Qwen returning exact P(Yes) vs P(No)."""
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    enc = tokenizer(prompt, return_tensors="pt").to(device)
+    prompt_len = int(enc["input_ids"].shape[1])
+
+    with model.base_only():
+        logits = model.base(**enc).logits[0, -1].float()
+
+    probs = F.softmax(logits, dim=-1)
+    yes_ids = {tokenizer.encode(w, add_special_tokens=False)[0] for w in ("Yes", "yes", "YES")}
+    no_ids = {tokenizer.encode(w, add_special_tokens=False)[0] for w in ("No", "no", "NO")}
+    p_yes = sum(float(probs[i].item()) for i in yes_ids)
+    p_no = sum(float(probs[i].item()) for i in no_ids)
+    denom = p_yes + p_no
+    return (p_yes / denom if denom > 0.0 else 0.0), prompt_len
+
+
+@torch.no_grad()
+def locate_slots(
+    model: QwenPointerLM,
+    tokenizer,
+    slots: tuple[Chunk, ...],
+    question: str,
+    *,
+    top_k: int = 3,
+    abstain_threshold: float = 0.98,
+) -> LocatedSlots:
+    """Stage 1: Single forward pass on `prompt + ' '` reading P(abstain) at -2 and slot pointer probs at -1."""
+    model.eval()
+    device = next(model.parameters()).device
+    if not slots:
+        return LocatedSlots((), 1.0, 0, 0)
+
+    slot_ids, slot_mask = tokenize_slots(slots, tokenizer, model.cfg, device)
+    mem, flat_valid, slot_keys, slot_valid = model.encode_slots(slot_ids, slot_mask)
+
+    prompt = format_prompt(question, tokenizer)
+    space_toks = tokenizer.encode(" ", add_special_tokens=False)
+    not_toks = tokenizer.encode("Not", add_special_tokens=False)
+    seq = prompt + space_toks[:1]
+
+    x = torch.tensor([seq], dtype=torch.long, device=device)
+    valid = torch.ones_like(x)
+    logits = model.decode(x, valid, mem, flat_valid, slot_keys, slot_valid)
+
+    # Position -2 is right after "Answer:" -> compare P("Not") vs P(" " | CITE) for abstention probability.
+    step0_probs = F.softmax(logits[0, -2].float(), dim=-1)
+    p_abstain = float(step0_probs[not_toks[0]].item()) if not_toks else 0.0
+
+    # Position -1 is right after "Answer: " -> exact pointer logits over all K retrieved slots.
+    step1_logits = logits[0, -1].float()
+    slot_logits = step1_logits[model.vocab_size : model.vocab_size + len(slots)]
+    # Normalize over the retrieved slots so pointer_prob reflects relative confidence across candidates.
+    cite_probs = F.softmax(slot_logits, dim=-1)
+
+    if p_abstain >= abstain_threshold:
+        return LocatedSlots((), p_abstain, len(prompt), 1)
+
+    order = [int(i) for i in torch.argsort(cite_probs, descending=True).tolist()]
+    picked = order[: min(top_k, len(slots))]
+
+    # Ensure at least one distinct-file candidate is included when available for cross-file conflict checks.
+    if len(picked) >= 2 and len({slots[i].file for i in picked}) == 1:
+        main_file = slots[picked[0]].file
+        alt = next((i for i in order[len(picked) :] if slots[i].file != main_file), None)
+        if alt is not None:
+            picked[-1] = alt
+
+    cands = tuple(
+        SlotCandidate(
+            slot_idx=i,
+            chunk=slots[i],
+            citation=slots[i].format_ref(),
+            pointer_prob=float(cite_probs[i].item()),
+        )
+        for i in picked
+    )
+    return LocatedSlots(cands, p_abstain, len(prompt), 1)
+
+
+def _read_single_candidate(
+    model: QwenPointerLM,
+    tokenizer,
+    cand: SlotCandidate,
+    question: str,
+    device: torch.device,
+    max_new_tokens: int = 64,
+) -> tuple[ExtractedOption | None, int, int]:
+    """Read 1 candidate chunk via unmodified frozen Qwen base and return (option_or_None, prompt_len, gen_len)."""
+    msgs = [
+        {
+            "role": "system",
+            "content": (
+                "Extract the exact answer to the question using ONLY the provided snippet. "
+                "Reply with ONLY the exact value (keeping any unit like 'per minute' or 'per second') "
+                "or concise phrase verbatim from the snippet — no extra commentary. "
+                "If the snippet is for a different environment/scope than asked or does not answer the question, "
+                "reply exactly: Not found."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Snippet ({cand.citation}):\n{cand.chunk.text}\n\nQuestion: {question.strip()}",
+        },
+    ]
+    txt, r_prob, min_p, plen, glen = _base_generate_with_probs(
+        model, tokenizer, msgs, device, max_new_tokens=max_new_tokens
+    )
+    cleaned = txt.strip()
+    if len(cleaned) >= 2 and cleaned[0] == "[" and cleaned[-1] == "]":
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned or cleaned.lower().startswith("not found"):
+        return None, plen, glen
+    return ExtractedOption(cand.citation, cleaned, cand.pointer_prob, r_prob, min_p), plen, glen
+
+
+@torch.no_grad()
+def generate_joint_read(
+    model: QwenPointerLM,
+    tokenizer,
+    index: ChunkIndex,
+    question: str,
+    *,
+    top_k: int = 3,
+    check_conflicts: bool = True,
+    conflict_threshold: float = 0.5,
+    max_new_tokens: int = 64,
+    slots_override: tuple[Chunk, ...] | None = None,
+) -> tuple[JointReadResult, tuple[Chunk, ...]]:
+    """2-stage Locate -> Per-Option Exact Read -> Contextual Conflict Judge with calibrated probabilities."""
+    model.eval()
+    device = next(model.parameters()).device
+    slots = slots_override if slots_override is not None else retrieve_chunks(index, question, k=model.cfg.k_slots)
+    if not slots:
+        ans = GraftAnswer("Not found in the provided files.", (), 0, 0)
+        return JointReadResult(ans, "not_found", 1.0, 0.0, 1.0, ()), ()
+
+    located = locate_slots(model, tokenizer, slots, question, top_k=top_k)
+    if not located.candidates:
+        ans = GraftAnswer("Not found in the provided files.", (), located.prompt_tokens, located.locate_steps)
+        return JointReadResult(ans, "not_found", located.p_abstain, 0.0, located.p_abstain, ()), slots
+
+    cands = located.candidates
+    total_prompt = located.prompt_tokens
+    total_gen = located.locate_steps
+
+    # Extract exact answer + token probabilities from top candidate chunks.
+    # For single-file corpora (or check_conflicts=False), stop on the first valid candidate (fast path).
+    # For multi-file corpora with check_conflicts=True, read up to 2 distinct files to compare contextually.
+    distinct_files = {c.chunk.file for c in cands}
+    multi_file = check_conflicts and len(distinct_files) >= 2
+    valid_pairs: list[tuple[SlotCandidate, ExtractedOption]] = []
+    seen_files: set[str] = set()
+
+    for cand in cands:
+        if multi_file and cand.chunk.file in seen_files:
+            continue
+        opt, plen, glen = _read_single_candidate(model, tokenizer, cand, question, device, max_new_tokens)
+        total_prompt += plen
+        total_gen += glen
+        if opt is None:
+            continue
+        seen_files.add(cand.chunk.file)
+        valid_pairs.append((cand, opt))
+        if not multi_file or len(valid_pairs) >= 2:
+            break
+
+    if not valid_pairs:
+        ans = GraftAnswer("Not found in the provided files.", (), total_prompt, total_gen)
+        return JointReadResult(ans, "not_found", max(located.p_abstain, 0.5), 0.0, located.p_abstain, ()), slots
+
+    # Only 1 source answered (or identical answers across sources): clean single-answer win.
+    norm_answers = {" ".join(opt.raw_answer.lower().split()) for _, opt in valid_pairs}
+    if len(valid_pairs) == 1 or len(norm_answers) == 1:
+        _, primary = valid_pairs[0]
+        all_opts = tuple(opt for _, opt in valid_pairs)
+        ans = GraftAnswer(f"{primary.citation} {primary.raw_answer}", (primary.citation,), total_prompt, total_gen)
+        return JointReadResult(ans, "ok", primary.read_prob, 0.0, located.p_abstain, all_opts), slots
+
+    # Two distinct files produced DIFFERENT answers -> run 1-forward-pass Contextual Conflict Judge
+    # with BOTH full snippets AND BOTH extracted answers laid side-by-side.
+    (c1, o1), (c2, o2) = valid_pairs[0], valid_pairs[1]
+    judge_msgs = [
+        {
+            "role": "system",
+            "content": (
+                "Compare Source A and Source B for the user's question. "
+                "Reply Yes if they genuinely contradict each other with incompatible values or policies for the same scope. "
+                "Reply No if they are compatible (for example: equivalent values in different units like 2/sec vs 120/min, "
+                "or different scopes/environments like production vs staging or global vs a single-task override). "
+                "Reply with ONLY Yes or No."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Question: {question.strip()}\n\n"
+                f"Source A ({c1.citation}):\n{c1.chunk.text}\nExtracted A: {o1.raw_answer}\n\n"
+                f"Source B ({c2.citation}):\n{c2.chunk.text}\nExtracted B: {o2.raw_answer}\n\n"
+                "Do Source A and Source B directly contradict each other? Reply Yes or No."
+            ),
+        },
+    ]
+    conflict_prob, j_plen = _base_yes_no_prob(model, tokenizer, judge_msgs, device)
+    total_prompt += j_plen
+    total_gen += 1
+
+    all_opts = (o1, o2)
+    if conflict_prob >= conflict_threshold:
+        reason_msgs = [
+            {
+                "role": "system",
+                "content": "In one short sentence (max 25 words), state the contradiction between Source A and Source B.",
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Question: {question.strip()}\n"
+                    f"Source A ({c1.citation}): {o1.raw_answer}\n"
+                    f"Source B ({c2.citation}): {o2.raw_answer}"
+                ),
+            },
+        ]
+        reason, _, _, r_plen, r_glen = _base_generate_with_probs(
+            model, tokenizer, reason_msgs, device, max_new_tokens=40
+        )
+        total_prompt += r_plen
+        total_gen += r_glen
+        summary = f"{o1.citation} {o1.raw_answer} vs {o2.citation} {o2.raw_answer} (conflicting sources)"
+        ans = GraftAnswer(summary, (o1.citation, o2.citation), total_prompt, total_gen)
+        return (
+            JointReadResult(ans, "conflict", conflict_prob, conflict_prob, located.p_abstain, all_opts, reason),
+            slots,
+        )
+
+    # Judge says compatible (e.g. equivalent units or different scope) -> return highest-confidence option
+    # while keeping BOTH options + their probabilities visible in provenance!
+    best_opt = max(all_opts, key=lambda o: o.pointer_prob * o.read_prob)
+    ans = GraftAnswer(f"{best_opt.citation} {best_opt.raw_answer}", (best_opt.citation,), total_prompt, total_gen)
+    return JointReadResult(ans, "ok", best_opt.read_prob, conflict_prob, located.p_abstain, all_opts), slots

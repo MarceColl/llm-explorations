@@ -5,6 +5,7 @@ import unittest
 
 from graft.chunker import Chunk, build_chunk_index, chunk_file, retrieve_scored_chunks
 from graft.extract import (
+    ExtractionOption,
     ExtractionResult,
     FieldExtraction,
     FieldSpec,
@@ -88,6 +89,35 @@ class TestExtractParsers(unittest.TestCase):
         parsed = json.loads(res.to_json(include_provenance=True))
         self.assertEqual(parsed["data"], {"rate_limit": 120, "optional_note": "n/a"})
         self.assertEqual(parsed["provenance"]["rate_limit"]["citations"], ["[README.md:1]"])
+
+        conflict_res = ExtractionResult(
+            fields=(
+                FieldExtraction(
+                    "rate_limit",
+                    None,
+                    "[README.md:1] 120 vs [stripe.py:4] 80 (conflicting sources)",
+                    ("[README.md:1]", "[stripe.py:4]"),
+                    "conflict",
+                    10.0,
+                    1.0,
+                    2.0,
+                    180.0,
+                    150,
+                    confidence=0.91,
+                    conflict_prob=0.91,
+                    options=(
+                        ExtractionOption(120, "120", "[README.md:1]", "ok", 0.54, 0.99, 0.98),
+                        ExtractionOption(80, "80", "[stripe.py:4]", "ok", 0.43, 0.98, 0.97),
+                    ),
+                    reason="README says 120/s while stripe.py sets 80/s.",
+                ),
+            )
+        )
+        self.assertEqual(len(conflict_res.failures(schema[:1])), 1)
+        cp = json.loads(conflict_res.to_json())["provenance"]["rate_limit"]
+        self.assertEqual(cp["status"], "conflict")
+        self.assertEqual(cp["conflict_prob"], 0.91)
+        self.assertEqual([o["value"] for o in cp["options"]], [120, 80])
 
     def test_scored_retrieval(self) -> None:
         idx = build_chunk_index(

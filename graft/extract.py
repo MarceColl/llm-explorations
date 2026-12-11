@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from graft.model import QwenPointerLM
 
 FieldType = Literal["str", "int", "float", "bool", "list[str]"]
-ExtractionStatus = Literal["ok", "not_found", "parse_error"]
+ExtractionStatus = Literal["ok", "not_found", "parse_error", "conflict"]
 DecodeMode = Literal["exact", "direct"]
 
 _VALID_TYPES: frozenset[str] = frozenset({"str", "int", "float", "bool", "list[str]"})
@@ -71,6 +71,17 @@ class FieldSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class ExtractionOption:
+    value: Any
+    raw_text: str
+    citation: str
+    status: ExtractionStatus
+    pointer_prob: float
+    read_prob: float
+    min_token_prob: float
+
+
+@dataclass(frozen=True, slots=True)
 class FieldExtraction:
     name: str
     value: Any
@@ -82,6 +93,10 @@ class FieldExtraction:
     read_ms: float
     gen_ms: float
     ctx_tokens: int
+    confidence: float = 1.0
+    conflict_prob: float = 0.0
+    options: tuple[ExtractionOption, ...] = ()
+    reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +115,8 @@ class ExtractionResult:
         for f in self.fields:
             if f.status == "parse_error":
                 bad.append(f"{f.name}: parse_error ({f.raw_text!r})")
+            elif f.status == "conflict":
+                bad.append(f"{f.name}: conflict ({f.raw_text!r})")
             elif f.status == "not_found" and required_map.get(f.name, False):
                 bad.append(f"{f.name}: required field not_found")
         return tuple(bad)
@@ -112,8 +129,22 @@ class ExtractionResult:
             "provenance": {
                 f.name: {
                     "status": f.status,
+                    "confidence": round(f.confidence, 4),
+                    "conflict_prob": round(f.conflict_prob, 4),
                     "citations": list(f.citations),
                     "raw": f.raw_text,
+                    "options": [
+                        {
+                            "value": o.value,
+                            "citation": o.citation,
+                            "status": o.status,
+                            "pointer_prob": round(o.pointer_prob, 4),
+                            "read_prob": round(o.read_prob, 4),
+                            "min_token_prob": round(o.min_token_prob, 4),
+                        }
+                        for o in f.options
+                    ],
+                    **({"reason": f.reason} if f.reason else {}),
                     "bm25_score": round(f.bm25_score, 3),
                     "term_coverage": round(f.term_coverage, 3),
                     "read_ms": round(f.read_ms, 2),
@@ -229,6 +260,9 @@ def extract(
     schema: Sequence[FieldSpec],
     *,
     mode: DecodeMode = "exact",
+    top_k: int = 3,
+    check_conflicts: bool = True,
+    conflict_threshold: float = 0.5,
     max_new_tokens: int = 64,
     min_score: float = 0.0,
     min_coverage: float = 0.0,
@@ -236,9 +270,8 @@ def extract(
     corpus_bytes: int = 0,
 ) -> ExtractionResult:
     """Run deterministic typed extraction: each field query -> BM25 -> pointer decode -> parser."""
-    from graft.model import generate_graft, generate_locate_read
+    from graft.model import generate_graft, generate_joint_read
 
-    decode_fn = generate_locate_read if mode == "exact" else generate_graft
     results: list[FieldExtraction] = []
 
     for spec in schema:
@@ -264,35 +297,89 @@ def extract(
                     read_ms=read_ms,
                     gen_ms=0.0,
                     ctx_tokens=0,
+                    confidence=1.0,
                 )
             )
             continue
 
         t0 = time.perf_counter()
-        ans, _ = decode_fn(
-            model,
-            tokenizer,
-            index,
-            spec.query,
-            max_new_tokens=max_new_tokens,
-            slots_override=slots,
-        )
-        gen_ms = (time.perf_counter() - t0) * 1000
-        value, status = parse_value(ans.text, ans.citations, spec.type, default=spec.default)
-        results.append(
-            FieldExtraction(
-                name=spec.name,
-                value=value,
-                raw_text=ans.text,
-                citations=ans.citations,
-                status=status,
-                bm25_score=top_score,
-                term_coverage=coverage,
-                read_ms=read_ms,
-                gen_ms=gen_ms,
-                ctx_tokens=ans.prompt_tokens + ans.generated_tokens,
+        if mode == "exact":
+            jr, _ = generate_joint_read(
+                model,
+                tokenizer,
+                index,
+                spec.query,
+                top_k=top_k,
+                check_conflicts=check_conflicts,
+                conflict_threshold=conflict_threshold,
+                max_new_tokens=max_new_tokens,
+                slots_override=slots,
             )
-        )
+            gen_ms = (time.perf_counter() - t0) * 1000
+            parsed_opts = tuple(
+                ExtractionOption(
+                    value=pv,
+                    raw_text=o.raw_answer,
+                    citation=o.citation,
+                    status=ps,
+                    pointer_prob=o.pointer_prob,
+                    read_prob=o.read_prob,
+                    min_token_prob=o.min_token_prob,
+                )
+                for o in jr.options
+                for pv, ps in (parse_value(f"{o.citation} {o.raw_answer}", (o.citation,), spec.type, default=spec.default),)
+            )
+            if jr.status == "conflict":
+                value: Any = spec.default
+                status: ExtractionStatus = "conflict"
+            elif jr.status == "not_found":
+                value = spec.default
+                status = "not_found"
+            else:
+                value, status = parse_value(jr.answer.text, jr.answer.citations, spec.type, default=spec.default)
+            results.append(
+                FieldExtraction(
+                    name=spec.name,
+                    value=value,
+                    raw_text=jr.answer.text,
+                    citations=jr.answer.citations,
+                    status=status,
+                    bm25_score=top_score,
+                    term_coverage=coverage,
+                    read_ms=read_ms,
+                    gen_ms=gen_ms,
+                    ctx_tokens=jr.answer.prompt_tokens + jr.answer.generated_tokens,
+                    confidence=jr.confidence,
+                    conflict_prob=jr.conflict_prob,
+                    options=parsed_opts,
+                    reason=jr.reason,
+                )
+            )
+        else:
+            ans, _ = generate_graft(
+                model,
+                tokenizer,
+                index,
+                spec.query,
+                max_new_tokens=max_new_tokens,
+                slots_override=slots,
+            )
+            gen_ms = (time.perf_counter() - t0) * 1000
+            value, status = parse_value(ans.text, ans.citations, spec.type, default=spec.default)
+            results.append(
+                FieldExtraction(
+                    name=spec.name,
+                    value=value,
+                    raw_text=ans.text,
+                    citations=ans.citations,
+                    status=status,
+                    bm25_score=top_score,
+                    term_coverage=coverage,
+                    read_ms=read_ms,
+                    gen_ms=gen_ms,
+                    ctx_tokens=ans.prompt_tokens + ans.generated_tokens,
+                )
+            )
 
     return ExtractionResult(
         fields=tuple(results),
@@ -329,8 +416,11 @@ def main() -> None:
         "--mode",
         choices=("exact", "direct"),
         default="exact",
-        help="exact: 2-stage pointer locate + frozen base exact read (default); direct: pure cross-attention decode",
+        help="exact: 2-stage joint Locate-then-Read with confidences (default); direct: pure cross-attention decode",
     )
+    parser.add_argument("--top-k", type=int, default=3, help="Number of pointer-located snippets passed to Stage 2")
+    parser.add_argument("--no-check-conflicts", action="store_true", help="Disable cross-file conflict detection probe")
+    parser.add_argument("--conflict-threshold", type=float, default=0.5, help="P(conflict) threshold to flag a conflict")
     parser.add_argument("--min-score", type=float, default=0.0, help="Global minimum BM25 score to attempt extraction")
     parser.add_argument(
         "--min-coverage",
@@ -369,6 +459,9 @@ def main() -> None:
         index,
         schema,
         mode=args.mode,
+        top_k=args.top_k,
+        check_conflicts=not args.no_check_conflicts,
+        conflict_threshold=args.conflict_threshold,
         max_new_tokens=args.max_new_tokens,
         min_score=args.min_score,
         min_coverage=args.min_coverage,
