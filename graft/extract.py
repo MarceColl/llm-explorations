@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 FieldType = Literal["str", "int", "float", "bool", "list[str]"]
 ExtractionStatus = Literal["ok", "not_found", "parse_error"]
+DecodeMode = Literal["exact", "direct"]
 
 _VALID_TYPES: frozenset[str] = frozenset({"str", "int", "float", "bool", "list[str]"})
 _CITE_TAG_RE = re.compile(r"\[[^\[\]\s]+:\d+(?:-\d+)?\]")
@@ -223,15 +224,17 @@ def extract(
     index: ChunkIndex,
     schema: Sequence[FieldSpec],
     *,
+    mode: DecodeMode = "exact",
     max_new_tokens: int = 64,
     min_score: float = 0.0,
     min_coverage: float = 0.0,
     corpus_files: int = 0,
     corpus_bytes: int = 0,
 ) -> ExtractionResult:
-    """Run deterministic typed extraction: each field query -> BM25 -> pointer-locked decode -> parser."""
-    from graft.model import generate_graft
+    """Run deterministic typed extraction: each field query -> BM25 -> pointer decode -> parser."""
+    from graft.model import generate_graft, generate_locate_read
 
+    decode_fn = generate_locate_read if mode == "exact" else generate_graft
     results: list[FieldExtraction] = []
 
     for spec in schema:
@@ -262,7 +265,7 @@ def extract(
             continue
 
         t0 = time.perf_counter()
-        ans, _ = generate_graft(
+        ans, _ = decode_fn(
             model,
             tokenizer,
             index,
@@ -318,6 +321,12 @@ def main() -> None:
     parser.add_argument("--lines-per-chunk", type=int, default=8)
     parser.add_argument("--stride", type=int, default=6)
     parser.add_argument("--max-new-tokens", type=int, default=64)
+    parser.add_argument(
+        "--mode",
+        choices=("exact", "direct"),
+        default="exact",
+        help="exact: 2-stage pointer locate + frozen base exact read (default); direct: pure cross-attention decode",
+    )
     parser.add_argument("--min-score", type=float, default=0.0, help="Global minimum BM25 score to attempt extraction")
     parser.add_argument(
         "--min-coverage",
@@ -356,6 +365,7 @@ def main() -> None:
         tokenizer,
         index,
         schema,
+        mode=args.mode,
         max_new_tokens=args.max_new_tokens,
         min_score=args.min_score,
         min_coverage=args.min_coverage,

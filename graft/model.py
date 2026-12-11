@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 import torch
 import torch.nn as nn
@@ -85,6 +87,7 @@ class LoRALinear(nn.Module):
         for p in self.base.parameters():
             p.requires_grad = False
         self.scale = alpha / rank
+        self.enabled = True
         self.lora_a = nn.Linear(base.in_features, rank, bias=False)
         self.lora_b = nn.Linear(rank, base.out_features, bias=False)
         nn.init.normal_(self.lora_a.weight, std=1.0 / math.sqrt(rank))
@@ -92,6 +95,8 @@ class LoRALinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.base(x.to(self.base.weight.dtype))
+        if not self.enabled:
+            return out
         lora = self.lora_b(self.lora_a(x.to(self.lora_a.weight.dtype))) * self.scale
         return out + lora.to(out.dtype)
 
@@ -320,6 +325,19 @@ class QwenPointerLM(nn.Module):
         mem, flat_valid, slot_keys, slot_valid = self.encode_slots(slot_tokens, slot_attn_mask)
         return self.decode(tokens, token_valid, mem, flat_valid, slot_keys, slot_valid)
 
+    @contextmanager
+    def base_only(self) -> Iterator[None]:
+        """Temporarily disable LoRA adapters so self.base runs as unmodified frozen Qwen."""
+        loras = [m for m in self.modules() if isinstance(m, LoRALinear)]
+        prev = [m.enabled for m in loras]
+        for m in loras:
+            m.enabled = False
+        try:
+            yield
+        finally:
+            for m, state in zip(loras, prev):
+                m.enabled = state
+
     def trainable_parameters(self) -> list[nn.Parameter]:
         return [p for p in self.parameters() if p.requires_grad]
 
@@ -445,3 +463,87 @@ def generate_graft(
         generated.append(nxt)
 
     return render_graft(generated, slots, tokenizer, model.vocab_size, model.cfg.k_slots, len(prompt)), slots
+
+
+@torch.no_grad()
+def generate_locate_read(
+    model: QwenPointerLM,
+    tokenizer,
+    index: ChunkIndex,
+    question: str,
+    *,
+    max_new_tokens: int = 64,
+    max_locate_tokens: int = 4,
+    slots_override: tuple[Chunk, ...] | None = None,
+) -> tuple[GraftAnswer, tuple[Chunk, ...]]:
+    """2-stage grounded decode: Stage 1 pointer-locates 1 slot (~2 tokens), Stage 2 exact-reads it via frozen base."""
+    model.eval()
+    device = next(model.parameters()).device
+    slots = slots_override if slots_override is not None else retrieve_chunks(index, question, k=model.cfg.k_slots)
+    if not slots:
+        return GraftAnswer("Not found in the provided files.", (), 0, 0), ()
+
+    slot_ids, slot_mask = tokenize_slots(slots, tokenizer, model.cfg, device)
+    mem, flat_valid, slot_keys, slot_valid = model.encode_slots(slot_ids, slot_mask)
+
+    # Stage 1: Locate exact slot via trained pointer head (typically 1-2 tokens).
+    prompt = format_prompt(question, tokenizer)
+    seq = list(prompt)
+    cited_slot: int | None = None
+    locate_steps = 0
+    for _ in range(max_locate_tokens):
+        x = torch.tensor([seq], dtype=torch.long, device=device)
+        valid = torch.ones_like(x)
+        logits = model.decode(x, valid, mem, flat_valid, slot_keys, slot_valid)
+        nxt = int(logits[0, -1].argmax().item())
+        locate_steps += 1
+        if nxt == tokenizer.eos_token_id:
+            break
+        if model.vocab_size <= nxt < model.vocab_size + len(slots):
+            cited_slot = nxt - model.vocab_size
+            break
+        seq.append(nxt)
+
+    if cited_slot is None:
+        return GraftAnswer("Not found in the provided files.", (), len(prompt), locate_steps), slots
+
+    # Stage 2: Exact causal read over ONLY the 1 cited chunk using unmodified frozen Qwen base.
+    chunk = slots[cited_slot]
+    ref = chunk.format_ref()
+    messages = [
+        {
+            "role": "system",
+            "content": (
+                "Extract the exact answer to the question using ONLY the provided snippet. "
+                "Reply with ONLY the exact value or concise phrase verbatim from the snippet. "
+                "If the snippet does not contain the answer, reply exactly: Not found."
+            ),
+        },
+        {
+            "role": "user",
+            "content": f"Snippet ({ref}):\n{chunk.text}\n\nQuestion: {question.strip()}",
+        },
+    ]
+    read_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    enc = tokenizer(read_prompt, return_tensors="pt").to(device)
+    prompt_len = int(enc["input_ids"].shape[1])
+
+    with model.base_only():
+        out_ids = model.base.generate(
+            **enc,
+            max_new_tokens=max_new_tokens,
+            do_sample=False,
+            temperature=None,
+            top_p=None,
+            top_k=None,
+            pad_token_id=tokenizer.eos_token_id,
+        )
+
+    gen_ids = out_ids[0, prompt_len:]
+    extracted = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+    total_gen = locate_steps + int(gen_ids.shape[0])
+
+    if not extracted or extracted.lower().startswith("not found"):
+        return GraftAnswer("Not found in the provided files.", (), prompt_len, total_gen), slots
+
+    return GraftAnswer(f"{ref} {extracted}", (ref,), prompt_len, total_gen), slots
