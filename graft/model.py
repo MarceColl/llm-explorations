@@ -58,7 +58,9 @@ class LoRALinear(nn.Module):
         nn.init.zeros_(self.lora_b.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.base(x) + self.lora_b(self.lora_a(x)) * self.scale
+        out = self.base(x.to(self.base.weight.dtype))
+        lora = self.lora_b(self.lora_a(x.to(self.lora_a.weight.dtype))) * self.scale
+        return out + lora.to(out.dtype)
 
 
 class GatedCrossAttention(nn.Module):
@@ -79,13 +81,14 @@ class GatedCrossAttention(nn.Module):
     def forward(self, x: torch.Tensor, mem: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         b, tq, d = x.shape
         tk = mem.shape[1]
-        q = self.wq(self.q_norm(x)).view(b, tq, self.n_heads, self.head_dim).transpose(1, 2)
-        m = self.mem_norm(mem)
+        wd = self.wq.weight.dtype
+        q = self.wq(self.q_norm(x.to(wd))).view(b, tq, self.n_heads, self.head_dim).transpose(1, 2)
+        m = self.mem_norm(mem.to(wd))
         k = self.wk(m).view(b, tk, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.wv(m).view(b, tk, self.n_heads, self.head_dim).transpose(1, 2)
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask.to(wd))
         out = self.wo(out.transpose(1, 2).contiguous().view(b, tq, d))
-        return x + torch.tanh(self.gate) * out
+        return x + (torch.tanh(self.gate) * out).to(x.dtype)
 
 
 def _causal_pad_mask(valid: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -181,13 +184,14 @@ class QwenPointerLM(nn.Module):
                 x = self._run_qwen_layer(layer, x, attn_mask, pos_ids, pos_emb)
 
         x = x.detach().view(b, k, l, -1)
-        slot_tags = self.slot_id_emb.weight[:k].to(x.dtype)  # [K, D]
+        sk_dtype = self.slot_key_proj.weight.dtype
+        slot_tags = self.slot_id_emb.weight[:k].to(sk_dtype)  # [K, D]
 
-        weights = valid_tok.to(x.dtype).unsqueeze(-1)
-        pooled = (x * weights).sum(dim=2) / weights.sum(dim=2).clamp(min=1.0)
+        weights = valid_tok.to(sk_dtype).unsqueeze(-1)
+        pooled = (x.to(sk_dtype) * weights).sum(dim=2) / weights.sum(dim=2).clamp(min=1.0)
         slot_keys = self.slot_key_proj(pooled) + slot_tags[None, :, :]  # [B, K, D]
 
-        mem = (x + slot_tags[None, :, None, :]).reshape(b, k * l, -1)
+        mem = (x + slot_tags[None, :, None, :].to(x.dtype)).reshape(b, k * l, -1)
         flat_valid = valid_tok.reshape(b, k * l)
         return mem, flat_valid, slot_keys, slot_valid
 
@@ -265,13 +269,16 @@ class QwenPointerLM(nn.Module):
             if key in self.cross_layers:
                 x = self.cross_layers[key](x, mem, step_mask)
 
+        # Also guard decode() under fp32 trainable + bf16 frozen mixed weights during eval.
         h = self.base.model.norm(x)
-        vocab_logits = self.base.lm_head(h)
+        vocab_logits = self.base.lm_head(h.to(self.base.lm_head.weight.dtype))
         scale = 1.0 / math.sqrt(h.shape[-1])
-        cite_logits = torch.bmm(self.cite_q(h), slot_keys.transpose(1, 2)) * scale
+        h_q = h.to(self.cite_q.weight.dtype)
+        sk = slot_keys.to(self.cite_q.weight.dtype)
+        cite_logits = torch.bmm(self.cite_q(h_q), sk.transpose(1, 2)) * scale
         cite_logits = cite_logits.masked_fill(~slot_valid[:, None, :], -1e9)
-        unlock_logit = self.unlock_head(h)
-        return torch.cat([vocab_logits, cite_logits, unlock_logit], dim=-1)
+        unlock_logit = self.unlock_head(h_q)
+        return torch.cat([vocab_logits.float(), cite_logits.float(), unlock_logit.float()], dim=-1)
 
     def forward(
         self,

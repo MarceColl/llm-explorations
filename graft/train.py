@@ -43,7 +43,7 @@ def evaluate(
     tokenizer,
     val_examples: list[GroundedExample],
     *,
-    n_eval: int = 30,
+    n_eval: int = 20,
     show_samples: int = 3,
 ) -> dict[str, tuple[int, int]]:
     model.eval()
@@ -103,7 +103,10 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
     model = QwenPointerLM(cfg).to(device)
     if use_bf16:
-        model.to(dtype=torch.bfloat16)
+        # Keep frozen base weights in bf16 for speed/VRAM, trainable adapter weights in fp32 for exact AdamW updates.
+        for p in model.parameters():
+            if not p.requires_grad:
+                p.data = p.data.to(torch.bfloat16)
 
     n_total = sum(p.numel() for p in model.parameters())
     n_train = sum(p.numel() for p in model.trainable_parameters())
