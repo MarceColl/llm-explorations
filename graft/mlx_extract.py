@@ -551,7 +551,7 @@ class MLXPointerEngine:
 
 def extract_mlx(
     engine: MLXPointerEngine,
-    index: ChunkIndex,
+    index: Any,
     schema: Sequence[FieldSpec],
     *,
     top_k: int = 3,
@@ -571,10 +571,13 @@ def extract_mlx(
     slots_all: list[tuple[Chunk, ...]] = [() for _ in range(n)]
     active_idxs: list[int] = []
 
-    # Step 0: Fast CPU BM25 + lexical coverage gate for every field
+    # Step 0: Fast CPU BM25 (Python ChunkIndex or Rust TantivyChunkIndex) + lexical coverage gate
     for i, spec in enumerate(schema):
         t0 = time.perf_counter()
-        scored = retrieve_scored_chunks(index, spec.query, k=engine.k_slots)
+        if hasattr(index, "retrieve_scored_chunks"):
+            scored = index.retrieve_scored_chunks(spec.query, k=engine.k_slots)
+        else:
+            scored = retrieve_scored_chunks(index, spec.query, k=engine.k_slots)
         read_ms_list[i] = (time.perf_counter() - t0) * 1000
         slots = tuple(c for c, _ in scored)
         top_score = scored[0][1] if scored else 0.0
