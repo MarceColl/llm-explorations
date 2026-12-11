@@ -24,8 +24,8 @@ def main() -> None:
     parser.add_argument("--dir", type=Path, required=True, help="Folder of markdown/code/text files")
     parser.add_argument("--adapter", type=Path, default=Path("qwen_pointer_adapter.safetensors"))
     parser.add_argument("--model-id", type=str, default="Qwen/Qwen2.5-0.5B-Instruct")
-    parser.add_argument("--lines-per-chunk", type=int, default=6)
-    parser.add_argument("--stride", type=int, default=4)
+    parser.add_argument("--lines-per-chunk", type=int, default=12)
+    parser.add_argument("--stride", type=int, default=8)
     args = parser.parse_args()
 
     device = _pick_device()
