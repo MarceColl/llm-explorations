@@ -26,6 +26,7 @@ from graft.extract import (
     FieldExtraction,
     FieldSpec,
     compute_term_coverage,
+    format_highlighted_excerpt,
     load_schema,
     parse_value,
 )
@@ -764,7 +765,7 @@ def extract_mlx(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Fast batched MLX 4-bit typed JSON extraction")
     parser.add_argument("--dir", type=Path, required=True, help="Folder or single file to index")
-    parser.add_argument("--schema", type=Path, required=True, help="JSON schema file")
+    parser.add_argument("--schema", type=Path, default=None, help="JSON schema file (omit for interactive REPL)")
     parser.add_argument("--adapter", type=Path, required=True, help="Trained pointer adapter .safetensors")
     parser.add_argument("--mlx-model-id", type=str, default=None, help="Override MLX 4-bit base model repo")
     parser.add_argument("--lines-per-chunk", type=int, default=8)
@@ -781,7 +782,6 @@ def main() -> None:
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
 
-    schema = load_schema(args.schema)
     t0 = time.perf_counter()
     engine = MLXPointerEngine(args.adapter, mlx_model_id=args.mlx_model_id)
     print(f"Loaded MLX 4-bit {engine.mlx_model_id} + {args.adapter.name} in {(time.perf_counter()-t0)*1000:.0f}ms", file=sys.stderr)
@@ -800,8 +800,50 @@ def main() -> None:
         t0 = time.perf_counter()
         reranker = MLXReranker()
         active_index = RerankedIndex(index, reranker, fetch_k=16, min_relevance=args.min_relevance)
-        print(f"Loaded {reranker.model_id} in {(time.perf_counter()-t0)*1000:.0f}ms", file=sys.stderr)
+        print(f"Loaded {reranker.model_id} in {(time.perf_counter()-t0)*1000:.0f}ms (top-16 -> top-8, min_rel={args.min_relevance})", file=sys.stderr)
 
+    if args.schema is None:
+        print("\nType a question (empty line or Ctrl-D to quit).\n")
+        use_ansi = sys.stdout.isatty()
+        while True:
+            try:
+                q = input("Q> ").strip()
+            except EOFError:
+                break
+            if not q:
+                break
+            res = extract_mlx(
+                engine,
+                active_index,
+                (FieldSpec("answer", q, "str"),),
+                top_k=8 if args.rerank else args.top_k,
+                use_rerank_scores=args.rerank,
+                check_conflicts=not args.no_check_conflicts,
+                conflict_threshold=args.conflict_threshold,
+                max_new_tokens=args.max_new_tokens,
+                min_score=args.min_score,
+                min_coverage=0.0 if args.rerank else args.min_coverage,
+                corpus_files=n_files,
+                corpus_bytes=total_bytes,
+            )
+            f = res.fields[0]
+            print(f"A> {f.raw_text}")
+            print(
+                f"   (status={f.status}, conf={f.confidence:.2f}, rel={f.bm25_score:.2f}, "
+                f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)"
+            )
+            if f.reason:
+                print(f"   conflict: {f.reason}")
+            for opt in f.options:
+                if opt.excerpt:
+                    rendered = format_highlighted_excerpt(opt.excerpt, opt.raw_text, ansi=use_ansi)
+                    print(f"   --- {opt.citation} ---")
+                    for line in rendered.splitlines():
+                        print(f"   | {line}")
+            print()
+        return
+
+    schema = load_schema(args.schema)
     result = extract_mlx(
         engine,
         active_index,
