@@ -82,11 +82,13 @@ uv run --extra all graft wiki --index-dir ./wiki_30k_index --rerank --compact
 
 | Benchmark | Model / Mode | Score | Latency | Peak RAM |
 |---|---|---|---|---|
-| **5 Messy HTML Listings (45 typed fields)** | `v5 1.5B` MLX 4-bit batched | **95.6% (43/45)** | **1,119 ms / page** | ~1.1 GB |
-| **5 Messy HTML Listings (45 typed fields)** | `v5 1.5B` PyTorch MPS | **97.8% (44/45)** | 2,890 ms / page | ~3.2 GB |
-| **Adversarial Cross-Doc Conflicts (10 cases)** | `v5 1.5B` MLX 4-bit | **8/10** | **395 ms / case** | ~1.1 GB |
-| **30K English Wikipedia Stress Suite (11 queries)** | `v5 1.5B` + `Qwen3-Reranker-0.6B` | **11/11 (100%)** | ~1.0–1.2 s / q | ~1.8 GB |
-| **30K English Wikipedia (BM25 only)** | `v5 1.5B` + Rust Tantivy | — | **240–315 ms / q** | ~1.1 GB |
+| **5 Messy HTML Listings (45 typed fields)** | **`v6 1.5B` (`span_layers=10`) MLX 4-bit** | **100.0% (45/45)** | **945 ms / page** | ~1.1 GB |
+| **5 Messy HTML Listings (45 typed fields)** | `v5 1.5B` (`span_layers=2`) MLX 4-bit | 95.6% (43/45) | 1,078 ms / page | ~1.1 GB |
+| **5 Messy HTML Listings (45 typed fields)** | `v5 1.5B` (`span_layers=2`) PyTorch MPS | 97.8% (44/45) | 2,890 ms / page | ~3.2 GB |
+| **Adversarial Cross-Doc Conflicts (10 cases)** | **`v6 1.5B` (`span_layers=10`) MLX 4-bit** | **9/10** | **370 ms / case** | ~1.1 GB |
+| **Adversarial Cross-Doc Conflicts (10 cases)** | `v5 1.5B` (`span_layers=2`) MLX 4-bit | 8/10 | 376 ms / case | ~1.1 GB |
+| **30K English Wikipedia Stress Suite (11 queries)** | `1.5B` + `Qwen3-Reranker-0.6B` | **11/11 (100%)** | ~1.0–1.2 s / q | ~1.8 GB |
+| **Stage-1 Pointer Locate only (1 query, 8 slots)** | `v5` (`span_layers=2`) / `v6` (`span_layers=10`) | — | **48.8 ms** / **112.4 ms** | ~1.1 GB |
 
 *(Training details for Colab L4 / A100 live in [COLAB.md](COLAB.md).)*
 
