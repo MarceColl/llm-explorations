@@ -24,6 +24,25 @@ from gojepa.mcts import run_latent_mcts
 from gojepa.model import LATENT_C, GoJEPAEngine
 
 STATIC_DIR = Path(__file__).parent / "static"
+DEFAULT_CHECKPOINT = Path.home() / ".cache" / "go-jepa" / "go_jepa_selfplay.safetensors"
+
+
+def _info_payload(engine: GoJEPAEngine) -> dict[str, Any]:
+    assert engine.probe is not None
+    return {
+        "board_size": BOARD_SIZE,
+        "komi": KOMI,
+        "param_count": engine.param_count,
+        "latent_shape": [BOARD_SIZE, BOARD_SIZE, LATENT_C],
+        "generation": engine.generation,
+        "train_ms": round(engine.train_ms, 1),
+        "n_windows": engine.n_windows,
+        "probe_val_acc": engine.probe.val_acc,
+        "probe_imagined_acc": engine.probe.imagined_acc,
+        "train_history": engine.train_history,
+        "selfplay_history": engine.selfplay_history,
+        "initial_state": _state_to_dict(GoState.empty()),
+    }
 
 
 def _state_from_dict(d: dict[str, Any] | None) -> GoState:
@@ -88,21 +107,7 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
                 return
 
             if self.path == "/api/info":
-                assert engine.probe is not None
-                self._send_json(
-                    {
-                        "board_size": BOARD_SIZE,
-                        "komi": KOMI,
-                        "param_count": engine.param_count,
-                        "latent_shape": [BOARD_SIZE, BOARD_SIZE, LATENT_C],
-                        "train_ms": round(engine.train_ms, 1),
-                        "n_windows": engine.n_windows,
-                        "probe_val_acc": engine.probe.val_acc,
-                        "probe_imagined_acc": engine.probe.imagined_acc,
-                        "train_history": engine.train_history,
-                        "initial_state": _state_to_dict(GoState.empty()),
-                    }
-                )
+                self._send_json(_info_payload(engine))
                 return
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
@@ -159,6 +164,19 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
                     )
                     return
 
+                if self.path == "/api/selfplay":
+                    n_games = max(32, min(320, int(body.get("n_games", 160))))
+                    n_sims = max(32, min(128, int(body.get("n_sims", 64))))
+                    steps = max(150, min(1000, int(body.get("steps", 450))))
+                    with lock:
+                        record = engine.run_selfplay_generation(
+                            n_games=n_games,
+                            n_sims=n_sims,
+                            steps=steps,
+                        )
+                    self._send_json({"ok": True, "record": record, "info": _info_payload(engine)})
+                    return
+
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
@@ -172,14 +190,36 @@ def main() -> None:
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--games", type=int, default=1200)
     parser.add_argument("--steps", type=int, default=1500)
+    parser.add_argument("--selfplay-gens", type=int, default=0)
+    parser.add_argument("--checkpoint", type=str, default=str(DEFAULT_CHECKPOINT))
+    parser.add_argument("--retrain", action="store_true", help="Ignore cached checkpoint and retrain from Gen 0")
     args = parser.parse_args()
 
-    print(f"Training Go-JEPA on {args.games} tactical 5x5 Go games ({args.steps} steps on MLX)...")
-    engine = GoJEPAEngine(n_games=args.games, steps=args.steps)
+    ckpt = Path(args.checkpoint) if args.checkpoint else None
+    if args.retrain and ckpt and ckpt.exists():
+        ckpt.unlink()
+        meta = ckpt.with_suffix(".json")
+        if meta.exists():
+            meta.unlink()
+        g0 = ckpt.with_name(ckpt.stem + "_gen0.safetensors")
+        if g0.exists():
+            g0.unlink()
+
+    if ckpt and ckpt.exists():
+        print(f"Loading Go-JEPA checkpoint from {ckpt}...")
+    else:
+        print(f"Training Go-JEPA on {args.games} tactical 5x5 Go games ({args.steps} steps on MLX)...")
+
+    engine = GoJEPAEngine(
+        n_games=args.games,
+        steps=args.steps,
+        checkpoint_path=ckpt,
+        selfplay_gens=args.selfplay_gens,
+    )
     assert engine.probe is not None
     print(
-        f"Ready in {engine.train_ms / 1000:.1f}s | {engine.param_count:,} params | "
-        f"probe val={engine.probe.val_acc:.3f}, 1-step imagined={engine.probe.imagined_acc:.3f}"
+        f"Ready (Gen {engine.generation}) | {engine.param_count:,} params | "
+        f"probe s0={engine.probe.val_acc:.3f}, 1-step imagined={engine.probe.imagined_acc:.3f}"
     )
 
     lock = threading.Lock()

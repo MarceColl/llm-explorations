@@ -401,7 +401,9 @@
       </div>
     </div>
 
-    <!-- RIGHT: Latent MCTS Thought Viewer -->
+    <!-- RIGHT COLUMN -->
+    <div style="display:flex;flex-direction:column;gap:16px;">
+    <!-- Latent MCTS Thought Viewer -->
     <div class="card">
       <h2>
         <span>Latent MCTS Thought Viewer (Zero Go Rules Inside Tree)</span>
@@ -433,15 +435,41 @@
       </table>
 
       <div class="pv-section-title" id="pv-title">
-        Principal Variation — boards decoded from <code>s_0 → s_1 → s_2 → s_3 → s_4 ∈ ℝ^{5×5×16}</code> via frozen read-only linear probe:
+        Principal Variation — boards decoded from <code>s_0 → s_1 → s_2 → s_3 → s_4 ∈ ℝ^{5×5×16}</code> via frozen read-only 3×3 linear probe:
       </div>
       <div class="pv-strip" id="pv-strip"></div>
 
       <div class="notice">
         <strong>How this works:</strong> At the root, <code>GoEncoder(board)</code> produces a spatial latent tensor <code>s_0 ∈ ℝ^{5×5×16}</code>.
         Inside MCTS, the rules engine is never called — each branch expands via <code>s_{t+1} = GoPredictor(s_t, move)</code> and evaluates via <code>GoValuePolicyHead(s_{t+1})</code>.
-        The mini-boards above are decoded after the fact by a frozen single-layer linear probe (zero training gradient into JEPA), showing how JEPA represents stones, captures, and territory purely in latent space.
+        The mini-boards above are decoded after the fact by a frozen 3×3 linear probe (zero training gradient into JEPA).
       </div>
+    </div>
+
+    <!-- Self-Play Evolution (MuZero Loop) -->
+    <div class="card">
+      <h2>
+        <span>MuZero-Style Latent Self-Play Loop</span>
+        <button id="btn-selfplay" class="primary" style="text-transform:none;letter-spacing:0;">+ Run Self-Play Gen (160 games)</button>
+      </h2>
+      <div id="sp-status" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+        Batched 32-game Latent MCTS self-play → 8× dihedral symmetry → soft MCTS policy distillation + 4-step latent MSE.
+      </div>
+      <table class="cand-table" style="margin-bottom:0;">
+        <thead>
+          <tr>
+            <th>Gen</th>
+            <th>Self-Play</th>
+            <th>Dyn / Val Loss</th>
+            <th>Probe (s₀ / ŝ₁)</th>
+            <th>vs Gen 0 Arena</th>
+          </tr>
+        </thead>
+        <tbody id="sp-tbody">
+          <tr><td colspan="5" style="color:var(--muted);padding:10px 8px;">No self-play generations yet. Click <strong>+ Run Self-Play Gen</strong> to evolve beyond Gen 0.</td></tr>
+        </tbody>
+      </table>
+    </div>
     </div>
   </div>
 </div>
@@ -814,18 +842,70 @@ function loadCustomBoard(boardArr, toPlay, moveCount) {
   runAnalyze();
 }
 
-async function boot() {
-  const info = await api('/api/info');
+function renderInfo(info) {
+  const genLabel = info.generation > 0 ? `Gen ${info.generation} (Self-Play)` : 'Gen 0 (Bootstrap)';
   document.getElementById('model-pills').innerHTML = `
+    <span class="pill" style="border-color:var(--accent);color:var(--accent);"><strong>${genLabel}</strong></span>
     <span class="pill">Params: <strong>${info.param_count.toLocaleString()}</strong></span>
     <span class="pill">Latent: <strong>ℝ<sup>${info.latent_shape.join('×')}</sup></strong></span>
-    <span class="pill">Trained: <strong>${(info.train_ms / 1000).toFixed(1)}s</strong></span>
-    <span class="pill">Probe (s₀ / 1-step ŝ₁): <strong>${(info.probe_val_acc * 100).toFixed(1)}% / ${(info.probe_imagined_acc * 100).toFixed(1)}%</strong></span>
+    <span class="pill">Probe (s₀ / ŝ₁): <strong>${(info.probe_val_acc * 100).toFixed(1)}% / ${(info.probe_imagined_acc * 100).toFixed(1)}%</strong></span>
   `;
+
+  const hist = info.selfplay_history || [];
+  const tbody = document.getElementById('sp-tbody');
+  if (!hist.length) {
+    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted);padding:10px 8px;">No self-play generations yet. Click <strong>+ Run Self-Play Gen</strong> to evolve beyond Gen 0.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = hist.map(r => {
+    const wr = (r.vs_gen0_win_rate * 100).toFixed(0);
+    const barW = Math.max(4, Math.round(r.vs_gen0_win_rate * 72));
+    const col = r.vs_gen0_win_rate >= 0.7 ? 'var(--emerald)' : (r.vs_gen0_win_rate >= 0.5 ? 'var(--accent)' : 'var(--amber)');
+    return `
+      <tr>
+        <td><strong>Gen ${r.gen}</strong></td>
+        <td>${r.selfplay_games}g · ${r.games_per_s} g/s</td>
+        <td>${r.dyn_loss} / ${r.val_loss}</td>
+        <td>${(r.probe_val_acc * 100).toFixed(1)}% / ${(r.probe_imagined_acc * 100).toFixed(1)}%</td>
+        <td><span class="visit-bar" style="width:${barW}px;background:${col};"></span><strong>${r.vs_gen0_wins}/${r.vs_gen0_games} (${wr}%)</strong></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function runSelfPlayGen() {
+  if (busy) return;
+  stopAutoPlay();
+  setError('');
+  const btn = document.getElementById('btn-selfplay');
+  const stEl = document.getElementById('sp-status');
+  btn.disabled = true;
+  setBusy(true, 'Running self-play gen…');
+  stEl.textContent = 'Playing 160 batched Latent MCTS self-play games + 8× dihedral training + 20-game arena vs Gen 0 (~25s)…';
+  try {
+    const res = await api('/api/selfplay', { n_games: 160, n_sims: 64, steps: 450 });
+    if (!res.ok) {
+      setError(res.error || 'Self-play failed');
+      return;
+    }
+    renderInfo(res.info);
+    const r = res.record;
+    stEl.textContent = `Gen ${r.gen} complete in ${r.total_s}s (${r.games_per_s} games/s) — beat Gen 0 ${r.vs_gen0_wins}/${r.vs_gen0_games} (${(r.vs_gen0_win_rate * 100).toFixed(0)}%), probe ${(r.probe_val_acc * 100).toFixed(1)}% / ${(r.probe_imagined_acc * 100).toFixed(1)}%.`;
+  } finally {
+    btn.disabled = false;
+    setBusy(false);
+  }
+}
+
+async function boot() {
+  const info = await api('/api/info');
+  renderInfo(info);
   state = info.initial_state;
   renderBoard();
   renderMctsPanel();
 }
+
+document.getElementById('btn-selfplay').addEventListener('click', runSelfPlayGen);
 
 document.getElementById('sims-slider').addEventListener('input', e => {
   document.getElementById('sims-label').textContent = e.target.value;
