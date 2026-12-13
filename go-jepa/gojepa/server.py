@@ -173,16 +173,18 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
                     return
 
                 if self.path == "/api/selfplay":
-                    default_g = 256 if sz <= 5 else 192
+                    default_g = 256 if sz <= 5 else 128
                     n_games = max(32, min(320, int(body.get("n_games", default_g))))
                     n_sims = max(32, min(128, int(body.get("n_sims", 64))))
-                    steps = max(150, min(1000, int(body.get("steps", 500))))
+                    steps = max(100, min(600, int(body.get("steps", 250))))
                     with lock:
                         engine.maybe_reload_checkpoint()
                         record = engine.run_selfplay_generation(
                             n_games=n_games,
+                            batch_size_games=min(128, n_games),
                             n_sims=n_sims,
                             steps=steps,
+                            batch_size=128,
                         )
                         info = _info_payload(engine)
                     self._send_json({"ok": True, "record": record, "info": info})

@@ -8,21 +8,24 @@ from gojepa.selfplay import evaluate_match_batched
 
 
 def default_checkpoint_for_size(board_size: int) -> Path:
-    if board_size == 5:
-        return Path.home() / ".cache" / "go-jepa" / "go_jepa_v2_selfplay.safetensors"
     return Path.home() / ".cache" / "go-jepa" / f"go_jepa_{board_size}x{board_size}_selfplay.safetensors"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Resumable MuZero-style Latent Self-Play Trainer for Go-JEPA")
     parser.add_argument("--board-size", type=int, default=9, choices=[5, 7, 9])
-    parser.add_argument("--gens", type=int, default=50, help="Target total self-play generations")
-    parser.add_argument("--games-per-gen", type=int, default=192, help="Self-play games per generation")
-    parser.add_argument("--batch-games", type=int, default=64, help="Parallel self-play games per Metal batch")
-    parser.add_argument("--sims", type=int, default=64, help="Latent MCTS simulations per self-play move")
-    parser.add_argument("--steps", type=int, default=600, help="Gradient steps per generation")
-    parser.add_argument("--bootstrap-games", type=int, default=600, help="Initial Gen 0 tactical bootstrap games")
-    parser.add_argument("--bootstrap-steps", type=int, default=1500, help="Initial Gen 0 gradient steps")
+    parser.add_argument("--gens", type=int, default=60, help="Target total self-play generations")
+    parser.add_argument("--games-per-gen", type=int, default=128, help="Self-play games per generation")
+    parser.add_argument("--batch-games", type=int, default=128, help="Parallel self-play games per Metal batch")
+    parser.add_argument("--sims", type=int, default=56, help="Latent MCTS simulations per self-play/arena move")
+    parser.add_argument("--fast-sims", type=int, default=16, help="Fast-move sims if --playout-cap is enabled")
+    parser.add_argument("--full-sims", type=int, default=96, help="Deep policy-move sims if --playout-cap is enabled")
+    parser.add_argument("--full-prob", type=float, default=0.35, help="Fraction of full-sims moves if --playout-cap")
+    parser.add_argument("--playout-cap", action="store_true", help="Enable KataGo Playout Cap Randomization")
+    parser.add_argument("--steps", type=int, default=200, help="Compiled AMP gradient steps per generation (batch=128)")
+    parser.add_argument("--batch-size", type=int, default=128, help="Training batch size")
+    parser.add_argument("--bootstrap-games", type=int, default=500, help="Initial Gen 0 tactical bootstrap games")
+    parser.add_argument("--bootstrap-steps", type=int, default=900, help="Initial Gen 0 compiled AMP steps (batch=128)")
     parser.add_argument("--arena-every", type=int, default=5, help="Run 16-game arena vs Gen 0 every N gens")
     parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--retrain", action="store_true", help="Delete existing checkpoint and start from Gen 0")
@@ -30,7 +33,12 @@ def main() -> None:
 
     ckpt = Path(args.checkpoint) if args.checkpoint else default_checkpoint_for_size(args.board_size)
     if args.retrain:
-        for p in (ckpt, ckpt.with_suffix(".json"), ckpt.with_name(ckpt.stem + "_gen0.safetensors")):
+        for p in (
+            ckpt,
+            ckpt.with_suffix(".json"),
+            ckpt.with_name(ckpt.stem + "_gen0.safetensors"),
+            ckpt.with_name(ckpt.stem + "_buffer.npz"),
+        ):
             if p.exists():
                 p.unlink()
 
@@ -49,10 +57,12 @@ def main() -> None:
         steps=args.bootstrap_steps,
         checkpoint_path=ckpt,
     )
+    if ckpt.exists() and not eng._buf_b:
+        eng.load_checkpoint(ckpt, load_buffer=True)
     assert eng.probe is not None
     print(
-        f"Ready at Gen {eng.generation} | {eng.param_count:,} params | "
-        f"latent={args.board_size}x{args.board_size}x{eng.model.latent_c} | "
+        f"Ready at Gen {eng.generation} (Champion G{eng.champion_gen}, buf={sum(len(x) for x in eng._buf_b)} win) | "
+        f"{eng.param_count:,} params | latent={args.board_size}x{args.board_size}x{eng.model.latent_c} | "
         f"probe s0={eng.probe.val_acc:.4f}, s1={eng.probe.imagined_acc:.4f}",
         flush=True,
     )
@@ -60,7 +70,7 @@ def main() -> None:
     while eng.generation < args.gens:
         next_gen = eng.generation + 1
         prog = next_gen / max(args.gens, 1)
-        lr = 8.0e-4 if prog <= 0.35 else (5.0e-4 if prog <= 0.70 else 2.8e-4)
+        lr = 4.0e-4 if prog <= 0.35 else (2.5e-4 if prog <= 0.70 else 1.5e-4)
         # If previous gen triggered a rollback, dampen LR by 0.6x for one step
         if eng.selfplay_history and eng.selfplay_history[-1].get("gate_status") == "ROLLBACK":
             lr *= 0.6
@@ -70,7 +80,12 @@ def main() -> None:
             n_games=args.games_per_gen,
             batch_size_games=args.batch_games,
             n_sims=args.sims,
+            fast_sims=args.fast_sims,
+            full_sims=args.full_sims,
+            full_search_prob=args.full_prob,
+            playout_cap_rand=args.playout_cap,
             steps=args.steps,
+            batch_size=args.batch_size,
             lr=lr,
             max_buffer_gens=6,
             eval_games=16,

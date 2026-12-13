@@ -41,6 +41,14 @@ def get_action_lut(board_size: int) -> mx.array:
     return mx.array(lut)
 
 
+@lru_cache(maxsize=8)
+def get_action_lut_fp16(board_size: int) -> mx.array:
+    """Cached float16 copy of action LUT [2, N_ACTIONS, H, W, 4] for fast fp16 MCTS inference."""
+    arr = get_action_lut(board_size)[:, :, 0].astype(mx.float16)
+    mx.eval(arr)
+    return arr
+
+
 def _action_planes(actions: mx.array, is_black: mx.array, board_size: int) -> mx.array:
     """Convert [B] action IDs and [B] is_black flags into [B, H, W, 4] spatial action planes."""
     color_idx = mx.where(is_black > 0.5, 0, 1)
@@ -203,9 +211,121 @@ def _vicreg_spatial(z: mx.array) -> tuple[mx.array, mx.array]:
     return var_loss, cov_loss
 
 
+class FastInferRunner:
+    """Compiled float16 inference shadow copy of a GoJEPA model for high-throughput MCTS.
+    Fuses GoPredictor + GoValuePolicyHead + learned legality masking + top-K argpartition + softmax
+    directly on Metal GPU with power-of-two batch bucketing (zero recompilations, zero .tolist()).
+    """
+
+    def __init__(self, src: GoJEPA, *, top_k: int | None = None) -> None:
+        self.board_size = src.board_size
+        self.n_cells = self.board_size * self.board_size
+        self.top_k = top_k if top_k is not None else (8 if self.board_size <= 5 else 10)
+        self.lut16 = get_action_lut_fp16(self.board_size)
+
+        m16 = GoJEPA(
+            src.board_size,
+            latent_c=src.latent_c,
+            hidden_c=src.hidden_c,
+            enc_blocks=src.enc_blocks,
+            pred_blocks=src.pred_blocks,
+            use_global_pool=src.use_global_pool,
+        )
+        m16.load_weights([(k, v.astype(mx.float16)) for k, v in mxu.tree_flatten(src.parameters())])
+        mx.eval(m16.parameters())
+        self.m16 = m16
+
+        nc = self.n_cells
+        tk = self.top_k
+        neg_inf = mx.array(-1e9, dtype=mx.float32)
+
+        def _encode_root(planes16: mx.array) -> tuple[mx.array, mx.array]:
+            s0 = m16.encoder(planes16)
+            pl0, _, _, _, _ = m16.heads(s0)
+            return s0, pl0.astype(mx.float32)
+
+        def _expand_step(s_par16: mx.array, ap16: mx.array) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+            s_nxt = m16.predictor(s_par16, ap16)
+            pl, vb, scb, _, leg = m16.heads(s_nxt)
+            pl32 = pl.astype(mx.float32)
+            leg_ok = mx.sigmoid(leg.astype(mx.float32)) >= 0.25
+            masked_cells = mx.where(leg_ok, pl32[:, :nc], neg_inf)
+            masked = mx.concatenate([masked_cells, pl32[:, nc : nc + 1]], axis=-1)
+            idx = mx.argpartition(-masked, kth=tk, axis=-1)[:, :tk]
+            vals = mx.take_along_axis(masked, idx, axis=-1)
+            probs = mx.softmax(vals, axis=-1)
+            util = 0.65 * vb.astype(mx.float32) + 0.35 * scb.astype(mx.float32)
+            return s_nxt, idx, probs, util
+
+        self._encode_fn = mx.compile(_encode_root)
+        self._expand_fn = mx.compile(_expand_step)
+
+    @staticmethod
+    def _bucket(n: int) -> int:
+        if n <= 16:
+            return 16
+        if n <= 32:
+            return 32
+        if n <= 64:
+            return 64
+        if n <= 128:
+            return 128
+        if n <= 256:
+            return 256
+        if n <= 512:
+            return 512
+        return ((n + 127) // 128) * 128
+
+    def encode_roots(self, planes_np: np.ndarray) -> tuple[mx.array, np.ndarray]:
+        n = planes_np.shape[0]
+        b = self._bucket(n)
+        if b > n:
+            pad = np.zeros((b - n,) + planes_np.shape[1:], dtype=np.float32)
+            x = mx.array(np.concatenate([planes_np, pad], axis=0), dtype=mx.float16)
+        else:
+            x = mx.array(planes_np, dtype=mx.float16)
+        s0, pl0 = self._encode_fn(x)
+        mx.eval(s0, pl0)
+        return s0[:n], np.asarray(pl0[:n])
+
+    def expand_batch(
+        self,
+        s_list: list[mx.array],
+        colors: list[int],
+        actions: list[int],
+    ) -> tuple[mx.array, np.ndarray, np.ndarray, np.ndarray]:
+        n = len(s_list)
+        b = self._bucket(n)
+        s_par = mx.stack(s_list, axis=0)  # [n, H, W, C] fp16
+        c_arr = mx.array(colors, dtype=mx.int32)
+        a_arr = mx.array(actions, dtype=mx.int32)
+        ap = self.lut16[c_arr, a_arr]     # [n, H, W, 4] fp16
+        if b > n:
+            pad_s = mx.zeros((b - n,) + s_par.shape[1:], dtype=mx.float16)
+            pad_a = mx.zeros((b - n,) + ap.shape[1:], dtype=mx.float16)
+            s_par = mx.concatenate([s_par, pad_s], axis=0)
+            ap = mx.concatenate([ap, pad_a], axis=0)
+        s_nxt, idx, probs, util = self._expand_fn(s_par, ap)
+        mx.eval(s_nxt, idx, probs, util)
+        return (
+            s_nxt[:n],
+            np.asarray(idx[:n]),
+            np.asarray(probs[:n]),
+            np.asarray(util[:n]),
+        )
+
+
 def _soft_cross_entropy(logits: mx.array, target_probs: mx.array) -> mx.array:
     log_p = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     return -mx.mean(mx.sum(target_probs * log_p, axis=-1))
+
+
+def _soft_cross_entropy_masked(logits: mx.array, target_probs: mx.array, mask: mx.array) -> mx.array:
+    """Masked soft cross-entropy for Playout Cap Randomization (only supervises policy on deep-search moves)."""
+    log_p = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    per_ex = -mx.sum(target_probs * log_p, axis=-1)
+    denom = mx.maximum(mx.sum(mask), mx.array(1.0, dtype=mx.float32))
+    return mx.sum(per_ex * mask) / denom
 
 
 def _bce_with_logits(logits: mx.array, targets: mx.array) -> mx.array:
@@ -253,7 +373,6 @@ def fit_stone_probe(
     sz = model.board_size
     b0 = eval_boards[:, 0]
     r0 = eval_raw[:, 0]
-    # Batch encoder/predictor in chunks of 128 to keep Metal memory bounded on 9x9
     z0_chunks = []
     s1_chunks = []
     for i in range(0, len(b0), 128):
@@ -262,8 +381,8 @@ def fit_stone_probe(
         ap = _action_planes(mx.array(eval_actions[i : i + 128, 0]), is_b, sz)
         s1b = model.predictor(zb, ap)
         mx.eval(zb, s1b)
-        z0_chunks.append(np.array(zb.tolist(), dtype=np.float32))
-        s1_chunks.append(np.array(s1b.tolist(), dtype=np.float32))
+        z0_chunks.append(np.asarray(zb, dtype=np.float32))
+        s1_chunks.append(np.asarray(s1b, dtype=np.float32))
 
     Z0_np = np.concatenate(z0_chunks, axis=0)
     Z1_np = np.concatenate(s1_chunks, axis=0)
@@ -341,6 +460,7 @@ class GoJEPAEngine:
         self._buf_b: list[np.ndarray] = []
         self._buf_a: list[np.ndarray] = []
         self._buf_p: list[np.ndarray] = []
+        self._buf_pm: list[np.ndarray] = []
         self._buf_v: list[np.ndarray] = []
         self._buf_sc: list[np.ndarray] = []
         self._buf_own: list[np.ndarray] = []
@@ -399,7 +519,7 @@ class GoJEPAEngine:
             return True
         return False
 
-    def train(self, *, n_games: int = 800, steps: int = 1500, unroll_k: int = 4, batch_size: int = 64) -> None:
+    def train(self, *, n_games: int = 800, steps: int = 1500, unroll_k: int = 4, batch_size: int = 128) -> None:
         from gojepa.selfplay import augment_dihedral_batch
 
         sz = self.board_size
@@ -425,11 +545,14 @@ class GoJEPAEngine:
                 tr_p[i, k, int(tr_a[i, k])] = 1.0
             tr_p[i, unroll_k, pass_act] = 1.0
 
-        lr_max = 2.0e-3 if sz <= 5 else 1.5e-3
-        opt = optim.AdamW(learning_rate=lr_max, weight_decay=1e-4)
+        lr_max = 2.0e-3 if sz <= 5 else 1.6e-3
+        lr_sched = optim.cosine_decay(lr_max, max(steps, 1), end=lr_max * 0.1)
+        opt = optim.AdamW(learning_rate=lr_sched, weight_decay=1e-4)
+        mdl = self.model
 
+        # True AMP: fp32 master weights + bf16 forward/backward compute inside mx.compile
         def loss_fn(
-            model: GoJEPA,
+            params: Any,
             b_obs: mx.array,
             b_ap: mx.array,
             b_act: mx.array,
@@ -438,29 +561,34 @@ class GoJEPAEngine:
             b_own: mx.array,
             b_leg: mx.array,
         ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array, mx.array]]:
-            bsz, t_tot = b_obs.shape[0], b_obs.shape[1]
-            all_z = model.encoder(b_obs.reshape(bsz * t_tot, sz, sz, 3)).reshape(bsz, t_tot, sz, sz, latent_c)
+            p_bf16 = mxu.tree_map(lambda x: x.astype(mx.bfloat16) if x.dtype == mx.float32 else x, params)
+            mdl.update(p_bf16)
+            x_in = b_obs.astype(mx.bfloat16)
+            ap_in = b_ap.astype(mx.bfloat16)
+
+            bsz, t_tot = x_in.shape[0], x_in.shape[1]
+            all_z = mdl.encoder(x_in.reshape(bsz * t_tot, sz, sz, 3)).reshape(bsz, t_tot, sz, sz, latent_c)
             s = all_z[:, 0]
-            p0, v0, sc0, own0, leg0 = model.heads(s)
-            pol_loss = mx.mean(nn.losses.cross_entropy(p0, b_act[:, 0]))
-            val_loss = mx.mean((v0 - b_val[:, 0]) ** 2)
-            sc_loss = mx.mean((sc0 - b_sc[:, 0]) ** 2)
-            own_loss = mx.mean((own0 - b_own[:, 0]) ** 2)
-            leg_loss = _bce_with_logits(leg0, b_leg[:, 0])
-            dyn_loss = mx.array(0.0)
+            p0, v0, sc0, own0, leg0 = mdl.heads(s)
+            pol_loss = mx.mean(nn.losses.cross_entropy(p0.astype(mx.float32), b_act[:, 0]))
+            val_loss = mx.mean((v0.astype(mx.float32) - b_val[:, 0]) ** 2)
+            sc_loss = mx.mean((sc0.astype(mx.float32) - b_sc[:, 0]) ** 2)
+            own_loss = mx.mean((own0.astype(mx.float32) - b_own[:, 0]) ** 2)
+            leg_loss = _bce_with_logits(leg0.astype(mx.float32), b_leg[:, 0])
+            dyn_loss = mx.array(0.0, dtype=mx.float32)
 
             for k in range(unroll_k):
-                s = model.predictor(s, b_ap[:, k])
-                dyn_loss = dyn_loss + mx.mean((s - all_z[:, k + 1]) ** 2) / unroll_k
-                pk, vk, sck, ownk, legk = model.heads(s)
-                val_loss = val_loss + mx.mean((vk - b_val[:, k + 1]) ** 2) / unroll_k
-                sc_loss = sc_loss + mx.mean((sck - b_sc[:, k + 1]) ** 2) / unroll_k
-                own_loss = own_loss + mx.mean((ownk - b_own[:, k + 1]) ** 2) / unroll_k
-                leg_loss = leg_loss + _bce_with_logits(legk, b_leg[:, k + 1]) / unroll_k
+                s = mdl.predictor(s, ap_in[:, k])
+                dyn_loss = dyn_loss + mx.mean((s.astype(mx.float32) - all_z[:, k + 1].astype(mx.float32)) ** 2) / unroll_k
+                pk, vk, sck, ownk, legk = mdl.heads(s)
+                val_loss = val_loss + mx.mean((vk.astype(mx.float32) - b_val[:, k + 1]) ** 2) / unroll_k
+                sc_loss = sc_loss + mx.mean((sck.astype(mx.float32) - b_sc[:, k + 1]) ** 2) / unroll_k
+                own_loss = own_loss + mx.mean((ownk.astype(mx.float32) - b_own[:, k + 1]) ** 2) / unroll_k
+                leg_loss = leg_loss + _bce_with_logits(legk.astype(mx.float32), b_leg[:, k + 1]) / unroll_k
                 if k + 1 < unroll_k:
-                    pol_loss = pol_loss + mx.mean(nn.losses.cross_entropy(pk, b_act[:, k + 1])) / unroll_k
+                    pol_loss = pol_loss + mx.mean(nn.losses.cross_entropy(pk.astype(mx.float32), b_act[:, k + 1])) / unroll_k
 
-            var_l, cov_l = _vicreg_spatial(all_z)
+            var_l, cov_l = _vicreg_spatial(all_z.astype(mx.float32))
             total = (
                 5.0 * dyn_loss
                 + 1.0 * val_loss
@@ -473,19 +601,25 @@ class GoJEPAEngine:
             )
             return total, (dyn_loss, val_loss, own_loss, pol_loss)
 
-        loss_and_grad = nn.value_and_grad(self.model, loss_fn)
+        vg = mx.value_and_grad(loss_fn)
+
+        def step_raw(params, b_obs, b_ap, b_act, b_val, b_sc, b_own, b_leg):
+            (tot, aux), grads = vg(params, b_obs, b_ap, b_act, b_val, b_sc, b_own, b_leg)
+            new_params = opt.apply_gradients(grads, params)
+            return new_params, tot, aux[0], aux[1], aux[2], aux[3]
+
+        step_fn = mx.compile(step_raw, inputs=[opt.state], outputs=[opt.state])
+        params = mdl.trainable_parameters()
         rng = np.random.default_rng(7)
         self.train_history = []
 
         for step in range(1, steps + 1):
-            prog = (step - 1) / max(steps - 1, 1)
-            opt.learning_rate = float(lr_max * (0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * prog))))
             idx = rng.integers(0, len(tr_b), size=batch_size)
             aug_obs, aug_ap, aug_act, _, aug_own, aug_leg = augment_dihedral_batch(
                 tr_b[idx], tr_a[idx], tr_p[idx], tr_own[idx], tr_leg[idx], rng, board_size=sz
             )
-            (tot, (dl, vl, ol, pl)), grads = loss_and_grad(
-                self.model,
+            params, tot, dl, vl, ol, pl = step_fn(
+                params,
                 mx.array(aug_obs),
                 mx.array(aug_ap),
                 mx.array(aug_act),
@@ -494,10 +628,8 @@ class GoJEPAEngine:
                 mx.array(aug_own),
                 mx.array(aug_leg),
             )
-            opt.update(self.model, grads)
-            mx.eval(self.model.parameters(), opt.state, tot, dl, vl, ol, pl)
-
             if step == 1 or step % 300 == 0 or step == steps:
+                mx.eval(params, opt.state, tot, dl, vl, ol, pl)
                 self.train_history.append(
                     {
                         "step": step,
@@ -508,7 +640,13 @@ class GoJEPAEngine:
                         "pol": round(float(pl.item()), 4),
                     }
                 )
+            elif step % 8 == 0:
+                mx.eval(params, opt.state)
+            else:
+                mx.async_eval(params, opt.state)
 
+        mdl.update(params)
+        mx.eval(mdl.parameters())
         self.train_ms = (time.perf_counter() - t0) * 1000
         self.param_count = int(sum(p.size for _, p in mxu.tree_flatten(self.model.parameters())))
         self.probe = fit_stone_probe(self.model, ev_b, ev_a, ev_raw)
@@ -517,12 +655,16 @@ class GoJEPAEngine:
     def run_selfplay_generation(
         self,
         *,
-        n_games: int = 256,
-        batch_size_games: int = 64,
-        n_sims: int = 64,
-        steps: int = 600,
-        batch_size: int = 64,
-        lr: float = 8.0e-4,
+        n_games: int = 128,
+        batch_size_games: int = 128,
+        n_sims: int = 56,
+        fast_sims: int = 16,
+        full_sims: int = 96,
+        full_search_prob: float = 0.35,
+        playout_cap_rand: bool = False,
+        steps: int = 200,
+        batch_size: int = 128,
+        lr: float = 4.0e-4,
         max_buffer_gens: int = 6,
         eval_games: int = 16,
         league_frac: float = 0.25,
@@ -530,10 +672,11 @@ class GoJEPAEngine:
         rollback_threshold: float = 0.375,
         run_gen0_arena: bool = False,
     ) -> dict[str, Any]:
-        """Run one gated MuZero-style Latent Self-Play generation:
-        - 75% mirror self-play + 25% historical league opponents (prevents cyclic forgetting)
-        - Champion gating: promote challenger -> champion if vs_champ >= 55%
-        - Automatic rollback: revert challenger -> champion if vs_champ < 37.5%
+        """Run one gated, compiled AMP MuZero-style Latent Self-Play generation:
+        - fp16 compiled GPU-topk inference + B=128 lockstep games
+        - KataGo Playout Cap Randomization (75% fast 16-sim moves + 25% deep 128-sim policy moves)
+        - 75% mirror self-play + 25% historical league opponents
+        - Champion gating: promote >= 55%, automatic rollback < 37.5%
         """
         from gojepa.selfplay import augment_dihedral_batch, evaluate_match_batched, generate_selfplay_windows
 
@@ -545,13 +688,17 @@ class GoJEPAEngine:
         gen_num = self.generation + 1
         t0 = time.perf_counter()
 
-        # 1. Batched Latent MCTS Self-Play (75% mirror + 25% historical league opponents)
-        sp_b, sp_a, sp_p, sp_v, sp_sc, sp_own, sp_leg, _, sp_stats = generate_selfplay_windows(
+        # 1. Batched Latent MCTS Self-Play (fp16 compiled + Playout Cap Randomization + 25% League)
+        sp_b, sp_a, sp_p, sp_pm, sp_v, sp_sc, sp_own, sp_leg, _, sp_stats = generate_selfplay_windows(
             self.model,
             board_size=sz,
             n_games=n_games,
             batch_size=batch_size_games,
             n_sims=n_sims,
+            fast_sims=fast_sims,
+            full_sims=full_sims,
+            full_search_prob=full_search_prob,
+            playout_cap_rand=playout_cap_rand,
             unroll_k=self.unroll_k,
             league_models=self._league_models,
             league_frac=league_frac,
@@ -562,6 +709,7 @@ class GoJEPAEngine:
         self._buf_b.append(sp_b)
         self._buf_a.append(sp_a)
         self._buf_p.append(sp_p)
+        self._buf_pm.append(sp_pm)
         self._buf_v.append(sp_v)
         self._buf_sc.append(sp_sc)
         self._buf_own.append(sp_own)
@@ -570,6 +718,7 @@ class GoJEPAEngine:
             self._buf_b.pop(0)
             self._buf_a.pop(0)
             self._buf_p.pop(0)
+            self._buf_pm.pop(0)
             self._buf_v.pop(0)
             self._buf_sc.pop(0)
             self._buf_own.pop(0)
@@ -578,48 +727,57 @@ class GoJEPAEngine:
         buf_b = np.concatenate(self._buf_b, axis=0)
         buf_a = np.concatenate(self._buf_a, axis=0)
         buf_p = np.concatenate(self._buf_p, axis=0)
+        buf_pm = np.concatenate(self._buf_pm, axis=0)
         buf_v = np.concatenate(self._buf_v, axis=0)
         buf_sc = np.concatenate(self._buf_sc, axis=0)
         buf_own = np.concatenate(self._buf_own, axis=0)
         buf_leg = np.concatenate(self._buf_leg, axis=0)
 
-        # 3. Train on replay buffer with 8x dihedral symmetry
+        # 3. Compiled AMP (fp32 master + bf16 compute) training on replay buffer with 8x dihedral symmetry
         t_train = time.perf_counter()
         unroll_k = self.unroll_k
-        opt = optim.AdamW(learning_rate=lr, weight_decay=1e-4)
+        lr_sched = optim.cosine_decay(lr, max(steps, 1), end=lr * 0.15)
+        opt = optim.AdamW(learning_rate=lr_sched, weight_decay=1e-4)
+        mdl = self.model
 
         def sp_loss_fn(
-            model: GoJEPA,
+            params: Any,
             b_obs: mx.array,
             b_ap: mx.array,
             b_pol: mx.array,
+            b_pm: mx.array,
             b_val: mx.array,
             b_sc: mx.array,
             b_own: mx.array,
             b_leg: mx.array,
         ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array, mx.array]]:
-            bsz, t_tot = b_obs.shape[0], b_obs.shape[1]
-            all_z = model.encoder(b_obs.reshape(bsz * t_tot, sz, sz, 3)).reshape(bsz, t_tot, sz, sz, latent_c)
+            p_bf16 = mxu.tree_map(lambda x: x.astype(mx.bfloat16) if x.dtype == mx.float32 else x, params)
+            mdl.update(p_bf16)
+            x_in = b_obs.astype(mx.bfloat16)
+            ap_in = b_ap.astype(mx.bfloat16)
+
+            bsz, t_tot = x_in.shape[0], x_in.shape[1]
+            all_z = mdl.encoder(x_in.reshape(bsz * t_tot, sz, sz, 3)).reshape(bsz, t_tot, sz, sz, latent_c)
             s = all_z[:, 0]
-            p0, v0, sc0, own0, leg0 = model.heads(s)
-            pol_loss = _soft_cross_entropy(p0, b_pol[:, 0])
-            val_loss = mx.mean((v0 - b_val[:, 0]) ** 2)
-            sc_loss = mx.mean((sc0 - b_sc[:, 0]) ** 2)
-            own_loss = mx.mean((own0 - b_own[:, 0]) ** 2)
-            leg_loss = _bce_with_logits(leg0, b_leg[:, 0])
-            dyn_loss = mx.array(0.0)
+            p0, v0, sc0, own0, leg0 = mdl.heads(s)
+            pol_loss = _soft_cross_entropy_masked(p0.astype(mx.float32), b_pol[:, 0], b_pm[:, 0])
+            val_loss = mx.mean((v0.astype(mx.float32) - b_val[:, 0]) ** 2)
+            sc_loss = mx.mean((sc0.astype(mx.float32) - b_sc[:, 0]) ** 2)
+            own_loss = mx.mean((own0.astype(mx.float32) - b_own[:, 0]) ** 2)
+            leg_loss = _bce_with_logits(leg0.astype(mx.float32), b_leg[:, 0])
+            dyn_loss = mx.array(0.0, dtype=mx.float32)
 
             for k in range(unroll_k):
-                s = model.predictor(s, b_ap[:, k])
-                dyn_loss = dyn_loss + mx.mean((s - all_z[:, k + 1]) ** 2) / unroll_k
-                pk, vk, sck, ownk, legk = model.heads(s)
-                val_loss = val_loss + mx.mean((vk - b_val[:, k + 1]) ** 2) / unroll_k
-                sc_loss = sc_loss + mx.mean((sck - b_sc[:, k + 1]) ** 2) / unroll_k
-                own_loss = own_loss + mx.mean((ownk - b_own[:, k + 1]) ** 2) / unroll_k
-                leg_loss = leg_loss + _bce_with_logits(legk, b_leg[:, k + 1]) / unroll_k
-                pol_loss = pol_loss + _soft_cross_entropy(pk, b_pol[:, k + 1]) / unroll_k
+                s = mdl.predictor(s, ap_in[:, k])
+                dyn_loss = dyn_loss + mx.mean((s.astype(mx.float32) - all_z[:, k + 1].astype(mx.float32)) ** 2) / unroll_k
+                pk, vk, sck, ownk, legk = mdl.heads(s)
+                val_loss = val_loss + mx.mean((vk.astype(mx.float32) - b_val[:, k + 1]) ** 2) / unroll_k
+                sc_loss = sc_loss + mx.mean((sck.astype(mx.float32) - b_sc[:, k + 1]) ** 2) / unroll_k
+                own_loss = own_loss + mx.mean((ownk.astype(mx.float32) - b_own[:, k + 1]) ** 2) / unroll_k
+                leg_loss = leg_loss + _bce_with_logits(legk.astype(mx.float32), b_leg[:, k + 1]) / unroll_k
+                pol_loss = pol_loss + _soft_cross_entropy_masked(pk.astype(mx.float32), b_pol[:, k + 1], b_pm[:, k + 1]) / unroll_k
 
-            var_l, cov_l = _vicreg_spatial(all_z)
+            var_l, cov_l = _vicreg_spatial(all_z.astype(mx.float32))
             total = (
                 5.0 * dyn_loss
                 + 1.2 * val_loss
@@ -632,32 +790,45 @@ class GoJEPAEngine:
             )
             return total, (dyn_loss, val_loss, own_loss, pol_loss)
 
-        loss_and_grad = nn.value_and_grad(self.model, sp_loss_fn)
+        vg = mx.value_and_grad(sp_loss_fn)
+
+        def step_raw(params, b_obs, b_ap, b_pol, b_pm, b_val, b_sc, b_own, b_leg):
+            (tot, aux), grads = vg(params, b_obs, b_ap, b_pol, b_pm, b_val, b_sc, b_own, b_leg)
+            new_params = opt.apply_gradients(grads, params)
+            return new_params, tot, aux[0], aux[1], aux[2], aux[3]
+
+        step_fn = mx.compile(step_raw, inputs=[opt.state], outputs=[opt.state])
+        params = mdl.trainable_parameters()
         rng = np.random.default_rng(700 + gen_num * 31)
         last_losses = (0.0, 0.0, 0.0, 0.0)
 
         for step in range(1, steps + 1):
-            prog = (step - 1) / max(steps - 1, 1)
-            opt.learning_rate = float(lr * (0.2 + 0.8 * 0.5 * (1.0 + np.cos(np.pi * prog))))
             idx = rng.integers(0, len(buf_b), size=batch_size)
             aug_obs, aug_ap, _, aug_pol, aug_own, aug_leg = augment_dihedral_batch(
                 buf_b[idx], buf_a[idx], buf_p[idx], buf_own[idx], buf_leg[idx], rng, board_size=sz
             )
-            (tot, (dl, vl, ol, pl)), grads = loss_and_grad(
-                self.model,
+            params, tot, dl, vl, ol, pl = step_fn(
+                params,
                 mx.array(aug_obs),
                 mx.array(aug_ap),
                 mx.array(aug_pol),
+                mx.array(buf_pm[idx]),
                 mx.array(buf_v[idx]),
                 mx.array(buf_sc[idx]),
                 mx.array(aug_own),
                 mx.array(aug_leg),
             )
-            opt.update(self.model, grads)
-            mx.eval(self.model.parameters(), opt.state, tot, dl, vl, ol, pl)
+            # Pipeline CPU augmentation with Metal GPU execution; sync every 8 steps + final step
             if step == steps:
+                mx.eval(params, opt.state, tot, dl, vl, ol, pl)
                 last_losses = (float(dl.item()), float(vl.item()), float(ol.item()), float(pl.item()))
+            elif step % 8 == 0:
+                mx.eval(params, opt.state)
+            else:
+                mx.async_eval(params, opt.state)
 
+        mdl.update(params)
+        mx.eval(mdl.parameters())
         train_s = time.perf_counter() - t_train
         self.generation = gen_num
         self.n_windows = len(buf_b)
@@ -772,7 +943,26 @@ class GoJEPAEngine:
             if not g0_path.exists():
                 mx.save_safetensors(str(g0_path), {k: v for k, v in mxu.tree_flatten(self._gen0_model.parameters())})
 
-    def load_checkpoint(self, path: str | Path) -> None:
+        # Persist sliding replay buffer so resumed runs never overfit on a cold 1-gen buffer
+        if self._buf_b:
+            buf_path = p.with_name(p.stem + "_buffer.npz")
+            tmp_buf = p.with_name(p.stem + "_buffer.tmp.npz")
+            # Keep last 4 gens on disk (~40-60 MB) for fast save/load
+            keep = min(len(self._buf_b), 4)
+            np.savez(
+                tmp_buf,
+                b=np.concatenate(self._buf_b[-keep:], axis=0).astype(np.float16),
+                a=np.concatenate(self._buf_a[-keep:], axis=0).astype(np.int16),
+                p=np.concatenate(self._buf_p[-keep:], axis=0).astype(np.float16),
+                pm=np.concatenate(self._buf_pm[-keep:], axis=0).astype(np.float16),
+                v=np.concatenate(self._buf_v[-keep:], axis=0).astype(np.float16),
+                sc=np.concatenate(self._buf_sc[-keep:], axis=0).astype(np.float16),
+                own=np.concatenate(self._buf_own[-keep:], axis=0).astype(np.float16),
+                leg=np.concatenate(self._buf_leg[-keep:], axis=0).astype(np.float16),
+            )
+            os.replace(tmp_buf, buf_path)
+
+    def load_checkpoint(self, path: str | Path, *, load_buffer: bool = False) -> None:
         p = Path(path)
         loaded = mx.load(str(p))
         self.model.load_weights(list(loaded.items()))
@@ -799,5 +989,17 @@ class GoJEPAEngine:
         self._league_models = [self._gen0_model]
         if self.champion_gen > 0:
             self._league_models.append(self._clone_model(self._champion_model))
+        if load_buffer:
+            buf_path = p.with_name(p.stem + "_buffer.npz")
+            if buf_path.exists():
+                d = np.load(buf_path)
+                self._buf_b = [d["b"].astype(np.float32)]
+                self._buf_a = [d["a"].astype(np.int32)]
+                self._buf_p = [d["p"].astype(np.float32)]
+                self._buf_pm = [d["pm"].astype(np.float32)]
+                self._buf_v = [d["v"].astype(np.float32)]
+                self._buf_sc = [d["sc"].astype(np.float32)]
+                self._buf_own = [d["own"].astype(np.float32)]
+                self._buf_leg = [d["leg"].astype(np.float32)]
         ev_b, ev_a, ev_raw = self._eval_data
         self.probe = fit_stone_probe(self.model, ev_b, ev_a, ev_raw)

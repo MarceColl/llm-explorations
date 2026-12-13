@@ -82,7 +82,7 @@ def run_latent_mcts(
     if state.move_count < min_pass_move and len(root_legals) > 1:
         root_legals.discard(pass_act)
 
-    p0_raw = np.array(p_logits0[0].tolist(), dtype=np.float32)
+    p0_raw = np.asarray(p_logits0[0], dtype=np.float32)
     mask0 = np.full((n_actions,), -1e9, dtype=np.float32)
     for a in root_legals:
         mask0[a] = p0_raw[a]
@@ -131,8 +131,8 @@ def run_latent_mcts(
             node.children[best_a] = child
             path.append(child)
 
-            pl_np = np.array(pl_next[0].tolist(), dtype=np.float32)
-            leg_np = np.array(leg_next[0].tolist(), dtype=np.float32)
+            pl_np = np.asarray(pl_next[0], dtype=np.float32)
+            leg_np = np.asarray(leg_next[0], dtype=np.float32)
             child_priors[id(child)] = masked_latent_priors(pl_np, leg_np, top_k=top_k)
 
             util_black = 0.65 * float(vb_next[0].item()) + 0.35 * float(scb_next[0].item())
@@ -162,7 +162,7 @@ def run_latent_mcts(
         pv_steps = []
         cur_a, cur_nd = a, ch
         for _ in range(4):
-            s_np = np.array(cur_nd.latent[0].tolist(), dtype=np.float32)
+            s_np = np.asarray(cur_nd.latent[0], dtype=np.float32)
             q_for_mover = -cur_nd.q
             win_prob_mover = 0.5 * (q_for_mover + 1.0)
             pv_steps.append(
@@ -191,7 +191,7 @@ def run_latent_mcts(
     root_val_black = float(v_black0[0].item())
     root_sc_tanh = float(np.clip(sc_black0[0].item(), -0.96, 0.96))
     root_score_est = float(score_scale(sz) * np.arctanh(root_sc_tanh))
-    s0_np = np.array(s0[0].tolist(), dtype=np.float32)
+    s0_np = np.asarray(s0[0], dtype=np.float32)
     own_list = [round(float(x), 3) for x in own0[0].tolist()]
 
     return {

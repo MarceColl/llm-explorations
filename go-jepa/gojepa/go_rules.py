@@ -169,18 +169,43 @@ def apply_move(state: GoState, action: int) -> tuple[GoState, int] | None:
 
 
 def legal_actions(state: GoState) -> list[int]:
+    """Fast exact legal move check: any empty non-ko cell with >=1 empty neighbor is guaranteed non-suicide (O(1))."""
+    b = state.board
     n_cells = state.n_cells
-    out = [a for a in range(n_cells) if state.board[a] == EMPTY and a != state.ko_point and apply_move(state, a) is not None]
+    ko = state.ko_point
+    neighbors = get_neighbors(state.board_size)
+    out: list[int] = []
+    for a in range(n_cells):
+        if b[a] != EMPTY or a == ko:
+            continue
+        # Fast path: if any orthogonal neighbor is empty, placing a stone has >=1 liberty -> always legal!
+        has_empty_nb = False
+        for nb in neighbors[a]:
+            if b[nb] == EMPTY:
+                has_empty_nb = True
+                break
+        if has_empty_nb or apply_move(state, a) is not None:
+            out.append(a)
     out.append(n_cells)
     return out
 
 
 def legal_cell_mask(state: GoState) -> np.ndarray:
     """Return [N_CELLS] float32 mask: 1.0 if intersection is a legal move for state.to_play, else 0.0."""
+    b = state.board
     n_cells = state.n_cells
+    ko = state.ko_point
+    neighbors = get_neighbors(state.board_size)
     mask = np.zeros((n_cells,), dtype=np.float32)
     for a in range(n_cells):
-        if state.board[a] == EMPTY and a != state.ko_point and apply_move(state, a) is not None:
+        if b[a] != EMPTY or a == ko:
+            continue
+        has_empty_nb = False
+        for nb in neighbors[a]:
+            if b[nb] == EMPTY:
+                has_empty_nb = True
+                break
+        if has_empty_nb or apply_move(state, a) is not None:
             mask[a] = 1.0
     return mask
 

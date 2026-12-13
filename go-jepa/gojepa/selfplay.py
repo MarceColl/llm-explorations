@@ -19,8 +19,8 @@ from gojepa.go_rules import (
     score_chinese,
     score_scale,
 )
-from gojepa.mcts import LatentNode, _softmax_np, masked_latent_priors
-from gojepa.model import GoJEPA, get_action_lut
+from gojepa.mcts import _softmax_np
+from gojepa.model import FastInferRunner, GoJEPA
 
 
 @lru_cache(maxsize=8)
@@ -98,147 +98,207 @@ def augment_dihedral_batch(
     return aug_obs, aug_ap, aug_act, aug_pol, aug_own, aug_leg
 
 
+class _FastNode:
+    """Compact slot-based Latent MCTS node with parallel arrays for fast PUCT selection."""
+
+    __slots__ = ("latent", "to_play", "visits", "value_sum", "acts", "priors", "children")
+
+    def __init__(self, latent: mx.array, to_play: int) -> None:
+        self.latent = latent          # [H, W, C] fp16
+        self.to_play = to_play
+        self.visits = 0
+        self.value_sum = 0.0
+        self.acts: list[int] | None = None
+        self.priors: list[float] | None = None
+        self.children: list[_FastNode | None] | None = None
+
+
 def run_batched_latent_mcts(
-    model: GoJEPA,
+    runner: FastInferRunner | GoJEPA,
     states: list[GoState],
     *,
     n_sims: int = 64,
+    per_game_sims: list[int] | None = None,
+    per_game_dirichlet: list[bool] | None = None,
+    vl_batch: int = 4,
     c_puct: float = 1.4,
     dirichlet_alpha: float | None = None,
     dirichlet_eps: float = 0.25,
     avoid_self_eyes: bool = False,
     rng: np.random.Generator,
 ) -> list[tuple[np.ndarray, float]]:
-    """Run Pure Latent-Space MCTS in lockstep across `B` games in batched Metal calls."""
+    """High-throughput Pure Latent-Space MCTS across `B` games in lockstep on Metal GPU.
+    Combines:
+      - Compiled fp16 shadow inference + GPU-side legality masking & top-K argpartition
+      - Virtual-Loss multi-leaf batching (`vl_batch=4` distinct leaves per tree per GPU call)
+      - Variable per-game simulation caps (`per_game_sims`) for KataGo Playout Cap Randomization
+    """
     bsz = len(states)
     if bsz == 0:
         return []
 
+    fast = runner if isinstance(runner, FastInferRunner) else FastInferRunner(runner)
     sz = states[0].board_size
     n_actions = sz * sz + 1
     pass_act = sz * sz
-    action_lut = get_action_lut(sz)
-    top_k = 8 if sz <= 5 else 10
     min_pass_move = 8 if sz <= 5 else 52
     min_eye_move = 10 if sz <= 5 else 24
     alpha = dirichlet_alpha if dirichlet_alpha is not None else (0.5 if sz <= 5 else 0.25)
 
+    sim_caps = per_game_sims if per_game_sims is not None else [n_sims] * bsz
+
+    # 1. Encode all B roots in ONE compiled fp16 GPU call
     planes = np.stack([st.to_planes() for st in states], axis=0)
-    s0_batch = model.encoder(mx.array(planes))
-    p0_logits_b, _, _, _, _ = model.heads(s0_batch)
-    mx.eval(s0_batch, p0_logits_b)
+    s0_batch, p0_all = fast.encode_roots(planes)
 
-    p0_all = np.array(p0_logits_b.tolist(), dtype=np.float32)
-
-    roots: list[LatentNode] = []
-    child_priors: dict[int, dict[int, float]] = {}
-
+    roots: list[_FastNode] = []
     for i, st in enumerate(states):
-        root = LatentNode(latent=s0_batch[i : i + 1], to_play=st.to_play)
-        roots.append(root)
-        legals = set(legal_actions(st))
+        root = _FastNode(latent=s0_batch[i], to_play=st.to_play)
+        legals = legal_actions(st)
         if st.move_count < min_pass_move and len(legals) > 1:
-            legals.discard(pass_act)
+            legals = [a for a in legals if a != pass_act]
         if avoid_self_eyes and st.move_count >= min_eye_move:
-            filtered = {a for a in legals if a == pass_act or not is_true_eye(st.board, a, st.to_play, sz)}
+            filtered = [a for a in legals if a == pass_act or not is_true_eye(st.board, a, st.to_play, sz)]
             if filtered:
                 legals = filtered
 
-        mask = np.full((n_actions,), -1e9, dtype=np.float32)
-        for a in legals:
-            mask[a] = p0_all[i, a]
-        priors = _softmax_np(mask)
+        leg_arr = np.array(legals, dtype=np.int32)
+        sub_logits = p0_all[i, leg_arr]
+        sub_p = _softmax_np(sub_logits)
 
-        # On 9x9, restrict root PUCT scan to top-28 legal moves (after noise) so CPU selection stays blazing fast
-        if dirichlet_eps > 0.0 and len(legals) > 1:
-            leg_list = sorted(legals)
-            noise = rng.dirichlet(np.full((len(leg_list),), alpha))
-            r_priors = {
-                a: float((1.0 - dirichlet_eps) * priors[a] + dirichlet_eps * noise[j])
-                for j, a in enumerate(leg_list)
-            }
-        else:
-            r_priors = {a: float(priors[a]) for a in legals}
+        use_dir = dirichlet_eps > 0.0 and len(legals) > 1 and (per_game_dirichlet is None or per_game_dirichlet[i])
+        if use_dir:
+            noise = rng.dirichlet(np.full((len(legals),), alpha))
+            sub_p = (1.0 - dirichlet_eps) * sub_p + dirichlet_eps * noise
 
-        if sz >= 9 and len(r_priors) > 28:
-            top_items = sorted(r_priors.items(), key=lambda kv: -kv[1])[:28]
-            z = sum(p for _, p in top_items)
-            r_priors = {a: p / max(z, 1e-12) for a, p in top_items}
-        child_priors[id(root)] = r_priors
+        if sz >= 9 and len(legals) > 28:
+            top_k_idx = np.argpartition(-sub_p, 28)[:28]
+            leg_arr = leg_arr[top_k_idx]
+            sub_p = sub_p[top_k_idx]
+            sub_p = sub_p / max(float(np.sum(sub_p)), 1e-12)
 
-    for _ in range(n_sims):
-        paths: list[list[LatentNode]] = []
-        expand_indices: list[int] = []
-        expand_parents: list[LatentNode] = []
+        root.acts = leg_arr.tolist()
+        root.priors = sub_p.tolist()
+        root.children = [None] * len(root.acts)
+        roots.append(root)
+
+    # 2. Pure Latent-Space MCTS Loop with Virtual-Loss Multi-Leaf Batching (ZERO Go rules inside!)
+    sims_done = [0] * bsz
+    sqrt_fn = math.sqrt
+    vl_loss = 1.0
+
+    while True:
+        active_games = [i for i in range(bsz) if sims_done[i] < sim_caps[i]]
+        if not active_games:
+            break
+
+        paths: list[list[_FastNode]] = []
+        expand_parents: list[_FastNode] = []
+        expand_slot: list[int] = []
+        expand_latents: list[mx.array] = []
         expand_actions: list[int] = []
         expand_colors: list[int] = []
+        pending_edges: set[tuple[int, int]] = set()
 
-        for i in range(bsz):
-            node = roots[i]
-            path = [node]
-            while True:
-                priors = child_priors.get(id(node))
-                if not priors:
+        # Keep GPU batch saturated (~128-256 leaves) without over-batching shallow 16-sim waves
+        eff_vl = vl_batch if len(active_games) <= 64 else min(vl_batch, 2)
+
+        for g_i in active_games:
+            rem = sim_caps[g_i] - sims_done[g_i]
+            k_leaves = min(eff_vl, rem)
+            for _ in range(k_leaves):
+                node = roots[g_i]
+                path = [node]
+                hit_dup = False
+                while True:
+                    acts = node.acts
+                    if not acts:
+                        hit_dup = True
+                        break
+                    priors = node.priors
+                    children = node.children
+                    assert priors is not None and children is not None
+                    c_sqrt = c_puct * sqrt_fn(node.visits if node.visits > 1 else 1)
+
+                    best_j = -1
+                    best_u = -1e18
+                    nid = id(node)
+                    for j in range(len(acts)):
+                        ch = children[j]
+                        if ch is None:
+                            if (nid, j) in pending_edges:
+                                continue
+                            u = c_sqrt * priors[j]
+                        else:
+                            v_ch = ch.visits
+                            u = (-ch.value_sum / v_ch if v_ch > 0 else 0.0) + c_sqrt * priors[j] / (1 + v_ch)
+                        if u > best_u:
+                            best_u = u
+                            best_j = j
+
+                    if best_j < 0:
+                        hit_dup = True
+                        break
+
+                    chosen_ch = children[best_j]
+                    if chosen_ch is not None:
+                        node = chosen_ch
+                        path.append(node)
+                        continue
+
+                    pending_edges.add((nid, best_j))
+                    paths.append(path)
+                    expand_parents.append(node)
+                    expand_slot.append(best_j)
+                    expand_latents.append(node.latent)
+                    expand_actions.append(acts[best_j])
+                    expand_colors.append(0 if node.to_play == BLACK else 1)
                     break
-                sqrt_n = math.sqrt(max(node.visits, 1))
-                best_a = -1
-                best_u = -1e18
-                for a, pr in priors.items():
-                    ch = node.children.get(a)
-                    if ch is None:
-                        q_val = 0.0
-                        u_val = c_puct * pr * sqrt_n
-                    else:
-                        q_val = -ch.q
-                        u_val = c_puct * pr * sqrt_n / (1 + ch.visits)
-                    score = q_val + u_val
-                    if score > best_u:
-                        best_u = score
-                        best_a = a
 
-                if best_a in node.children:
-                    node = node.children[best_a]
-                    path.append(node)
-                    continue
+                if hit_dup:
+                    break
 
-                expand_indices.append(i)
-                expand_parents.append(node)
-                expand_actions.append(best_a)
-                expand_colors.append(0 if node.to_play == BLACK else 1)
-                break
-            paths.append(path)
+                # Apply temporary virtual loss so subsequent leaves in same wave branch cleanly
+                for nd in path[1:]:
+                    nd.visits += 1
+                    nd.value_sum += vl_loss
+                path[0].visits += 1
+                sims_done[g_i] += 1
 
-        leaf_vals = [0.0] * bsz
-        if expand_indices:
-            s_par = mx.concatenate([nd.latent for nd in expand_parents], axis=0)
-            ap_b = action_lut[mx.array(expand_colors, dtype=mx.int32), mx.array(expand_actions, dtype=mx.int32)][:, 0]
-            s_nxt = model.predictor(s_par, ap_b)
-            pl_nxt, vb_nxt, scb_nxt, _, leg_nxt = model.heads(s_nxt)
-            mx.eval(s_nxt, pl_nxt, vb_nxt, scb_nxt, leg_nxt)
+        if not expand_parents:
+            for g_i in active_games:
+                sims_done[g_i] = sim_caps[g_i]
+            break
 
-            pl_np_all = np.array(pl_nxt.tolist(), dtype=np.float32)
-            vb_np_all = np.array(vb_nxt.tolist(), dtype=np.float32)
-            scb_np_all = np.array(scb_nxt.tolist(), dtype=np.float32)
-            leg_np_all = np.array(leg_nxt.tolist(), dtype=np.float32)
+        s_nxt, idx_np, prob_np, util_np = fast.expand_batch(expand_latents, expand_colors, expand_actions)
+        idx_list = idx_np.tolist()
+        prob_list = prob_np.tolist()
+        util_list = util_np.tolist()
 
-            for e_i, g_i in enumerate(expand_indices):
-                parent = expand_parents[e_i]
-                act = expand_actions[e_i]
-                child = LatentNode(
-                    latent=s_nxt[e_i : e_i + 1],
-                    to_play=-parent.to_play,
-                    prior=child_priors[id(parent)][act],
-                )
-                parent.children[act] = child
-                paths[g_i].append(child)
+        for e_i in range(len(expand_parents)):
+            parent = expand_parents[e_i]
+            slot = expand_slot[e_i]
+            child_tp = -parent.to_play
+            child = _FastNode(latent=s_nxt[e_i], to_play=child_tp)
+            child.acts = idx_list[e_i]
+            child.priors = prob_list[e_i]
+            child.children = [None] * len(child.acts)
+            assert parent.children is not None
+            parent.children[slot] = child
 
-                child_priors[id(child)] = masked_latent_priors(pl_np_all[e_i], leg_np_all[e_i], top_k=top_k)
-                util_black = 0.65 * float(vb_np_all[e_i]) + 0.35 * float(scb_np_all[e_i])
-                leaf_vals[g_i] = util_black * (1.0 if child.to_play == BLACK else -1.0)
+            path = paths[e_i]
+            # Undo temporary virtual loss
+            for nd in path[1:]:
+                nd.visits -= 1
+                nd.value_sum -= vl_loss
+            path[0].visits -= 1
 
-        for i in range(bsz):
-            v = leaf_vals[i]
-            for nd in reversed(paths[i]):
+            # Standard minimax backup including newly expanded leaf
+            v = util_list[e_i] if child_tp == BLACK else -util_list[e_i]
+            child.visits = 1
+            child.value_sum = v
+            v = -v
+            for nd in reversed(path):
                 nd.visits += 1
                 nd.value_sum += v
                 v = -v
@@ -246,11 +306,14 @@ def run_batched_latent_mcts(
     results: list[tuple[np.ndarray, float]] = []
     for root in roots:
         vc = np.zeros((n_actions,), dtype=np.float32)
-        for a, ch in root.children.items():
-            vc[a] = float(ch.visits)
+        if root.acts and root.children:
+            for a, ch in zip(root.acts, root.children):
+                if ch is not None:
+                    vc[a] = float(ch.visits)
         tot = float(np.sum(vc))
         probs = vc / tot if tot > 0 else np.full((n_actions,), 1.0 / n_actions, dtype=np.float32)
-        q_black = root.q * (1.0 if root.to_play == BLACK else -1.0)
+        q_root = root.value_sum / root.visits if root.visits > 0 else 0.0
+        q_black = q_root if root.to_play == BLACK else -q_root
         results.append((probs, float(q_black)))
     return results
 
@@ -259,9 +322,13 @@ def generate_selfplay_windows(
     model: GoJEPA,
     *,
     board_size: int = 9,
-    n_games: int = 256,
-    batch_size: int = 64,
+    n_games: int = 128,
+    batch_size: int = 128,
     n_sims: int = 64,
+    fast_sims: int = 16,
+    full_sims: int = 128,
+    full_search_prob: float = 0.25,
+    playout_cap_rand: bool = True,
     unroll_k: int = 4,
     temp_moves: int | None = None,
     max_moves: int | None = None,
@@ -278,14 +345,18 @@ def generate_selfplay_windows(
     np.ndarray,
     np.ndarray,
     np.ndarray,
+    np.ndarray,
     dict[str, Any],
 ]:
-    """Generate clean self-play games purely via batched Latent-Space MCTS.
-    When `league_models` is non-empty, `league_frac` (default 25%) of games play the current
-    model against historical checkpoints (half Black, half White) to prevent cyclic forgetting.
+    """Generate clean self-play games via compiled fp16 Latent MCTS + Playout Cap Randomization + 25% League.
+    Returns (boards, actions, policies, pol_masks, values, scores, ownership, legals, raw, stats).
     """
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
+
+    # Pre-compile fp16 inference runners ONCE for the entire self-play generation
+    main_runner = FastInferRunner(model)
+    league_runners = [FastInferRunner(lm) for lm in league_models] if league_models else []
 
     n_cells = board_size * board_size
     n_actions = n_cells + 1
@@ -299,6 +370,7 @@ def generate_selfplay_windows(
     win_boards: list[np.ndarray] = []
     win_actions: list[np.ndarray] = []
     win_policies: list[np.ndarray] = []
+    win_pol_masks: list[np.ndarray] = []
     win_values: list[np.ndarray] = []
     win_scores: list[np.ndarray] = []
     win_own: list[np.ndarray] = []
@@ -321,22 +393,22 @@ def generate_selfplay_windows(
         ep_legals: list[list[np.ndarray]] = [[legal_cell_mask(st)] for st in states]
         ep_acts: list[list[int]] = [[] for _ in range(cur_b)]
         ep_pols: list[list[np.ndarray]] = [[] for _ in range(cur_b)]
+        ep_pmasks: list[list[float]] = [[] for _ in range(cur_b)]
         active = list(range(cur_b))
 
-        # Assign per-game opponent: None = mirror self-play, else (league_model_idx, current_color)
         game_opp: list[tuple[int, int] | None] = [None] * cur_b
-        if league_models and league_frac > 0.0:
+        if league_runners and league_frac > 0.0:
             n_league = int(round(cur_b * league_frac))
+            # Pick 1 historical league opponent per batch so Metal GPU stays cleanly batched (2 groups max)
+            lm_idx = int(rng.integers(0, len(league_runners)))
             for i in range(n_league):
-                lm_idx = int(rng.integers(0, len(league_models)))
                 cur_color = BLACK if (i % 2 == 0) else -BLACK
                 game_opp[i] = (lm_idx, cur_color)
             league_games_played += n_league
 
         while active:
             auto_pass_idx: list[int] = []
-            # Group active search games by which model is to play (id -> (model, [game_indices]))
-            model_groups: dict[int, tuple[GoJEPA, list[int]]] = {}
+            runner_groups: dict[int, tuple[FastInferRunner, list[int]]] = {}
 
             for g_i in active:
                 st = states[g_i]
@@ -348,24 +420,39 @@ def generate_selfplay_windows(
                         continue
                 opp_info = game_opp[g_i]
                 if opp_info is not None and st.to_play != opp_info[1]:
-                    assert league_models is not None
-                    mdl = league_models[opp_info[0]]
+                    rnr = league_runners[opp_info[0]]
                 else:
-                    mdl = model
-                mid = id(mdl)
-                if mid not in model_groups:
-                    model_groups[mid] = (mdl, [])
-                model_groups[mid][1].append(g_i)
+                    rnr = main_runner
+                rid = id(rnr)
+                if rid not in runner_groups:
+                    runner_groups[rid] = (rnr, [])
+                runner_groups[rid][1].append(g_i)
 
-            chosen_map: dict[int, tuple[int, np.ndarray]] = {}
+            chosen_map: dict[int, tuple[int, np.ndarray, float]] = {}
             for g_i in auto_pass_idx:
-                chosen_map[g_i] = (pass_act, pass_one_hot)
+                chosen_map[g_i] = (pass_act, pass_one_hot, 1.0)
 
-            for mdl, idxs in model_groups.values():
+            for rnr, idxs in runner_groups.values():
+                if playout_cap_rand:
+                    if rnr is main_runner:
+                        is_full_list = [bool(rng.random() < full_search_prob) for _ in idxs]
+                        caps = [full_sims if f else fast_sims for f in is_full_list]
+                        dirs = is_full_list
+                    else:
+                        # Historical opponent plays fast sharp moves (avoids tiny full-search tail batches)
+                        is_full_list = [False] * len(idxs)
+                        caps = [max(fast_sims, 24)] * len(idxs)
+                        dirs = [False] * len(idxs)
+                else:
+                    is_full_list = [True] * len(idxs)
+                    caps = [n_sims] * len(idxs)
+                    dirs = [True] * len(idxs)
+
                 mcts_res = run_batched_latent_mcts(
-                    mdl,
+                    rnr,
                     [states[i] for i in idxs],
-                    n_sims=n_sims,
+                    per_game_sims=caps,
+                    per_game_dirichlet=dirs,
                     dirichlet_eps=0.25,
                     avoid_self_eyes=True,
                     rng=rng,
@@ -377,13 +464,15 @@ def generate_selfplay_windows(
                         act = int(rng.choice(n_actions, p=probs / np.sum(probs)))
                     else:
                         act = int(np.argmax(probs))
-                    chosen_map[g_i] = (act, probs)
+                    pm = 1.0 if is_full_list[j] else 0.0
+                    chosen_map[g_i] = (act, probs, pm)
 
             next_active: list[int] = []
             for g_i in active:
-                act, probs = chosen_map[g_i]
+                act, probs, pm = chosen_map[g_i]
                 st = states[g_i]
                 ep_pols[g_i].append(probs)
+                ep_pmasks[g_i].append(pm)
 
                 res = apply_move(st, act)
                 if res is None:
@@ -403,6 +492,7 @@ def generate_selfplay_windows(
 
         for g_i in range(cur_b):
             ep_pols[g_i].append(pass_one_hot)
+            ep_pmasks[g_i].append(0.0)
             _, _, diff, own = ownership_and_score_chinese(states[g_i])
             outcome = 1.0 if diff > 0 else -1.0
             score_norm = float(np.tanh(diff / sc_div))
@@ -424,6 +514,7 @@ def generate_selfplay_windows(
                 win_boards.append(np.stack(ep_planes[g_i][si : si + unroll_k + 1], axis=0))
                 win_actions.append(np.array(ep_acts[g_i][si : si + unroll_k], dtype=np.int32))
                 win_policies.append(np.stack(ep_pols[g_i][si : si + unroll_k + 1], axis=0))
+                win_pol_masks.append(np.array(ep_pmasks[g_i][si : si + unroll_k + 1], dtype=np.float32))
                 win_values.append(np.full((unroll_k + 1,), outcome, dtype=np.float32))
                 win_scores.append(np.full((unroll_k + 1,), score_norm, dtype=np.float32))
                 win_own.append(np.broadcast_to(own[None, :], (unroll_k + 1, n_cells)).copy())
@@ -444,6 +535,7 @@ def generate_selfplay_windows(
         np.stack(win_boards, axis=0),
         np.stack(win_actions, axis=0),
         np.stack(win_policies, axis=0),
+        np.stack(win_pol_masks, axis=0),
         np.stack(win_values, axis=0),
         np.stack(win_scores, axis=0),
         np.stack(win_own, axis=0),
@@ -462,8 +554,11 @@ def evaluate_match_batched(
     n_sims: int = 64,
     seed: int = 777,
 ) -> dict[str, Any]:
-    """Play `n_games` head-to-head between `challenger` and `baseline` (half Black, half White) via Latent MCTS."""
+    """Play `n_games` head-to-head between `challenger` and `baseline` using compiled fp16 Latent MCTS."""
     rng = np.random.default_rng(seed)
+    chal_runner = FastInferRunner(challenger)
+    base_runner = FastInferRunner(baseline)
+
     n_actions = board_size * board_size + 1
     pass_act = board_size * board_size
     max_m = 50 if board_size <= 5 else 96
@@ -477,11 +572,11 @@ def evaluate_match_batched(
         base_idx = [i for i in active if states[i].to_play != chal_color[i]]
 
         chosen_map: dict[int, int] = {}
-        for idxs, mdl in ((chal_idx, challenger), (base_idx, baseline)):
+        for idxs, rnr in ((chal_idx, chal_runner), (base_idx, base_runner)):
             if not idxs:
                 continue
             res = run_batched_latent_mcts(
-                mdl,
+                rnr,
                 [states[i] for i in idxs],
                 n_sims=n_sims,
                 dirichlet_eps=0.0,
