@@ -1,0 +1,1032 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Transformer X-Ray — Live Logit Lens &amp; Residual Stream</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --panel2: #171e2d;
+    --border: #232d42;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --dim: #5c6b84;
+    --attn: #38bdf8;
+    --mlp: #f59e0b;
+    --out: #34d399;
+    --neg: #fb7185;
+    --res: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: #0d111a;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 15px;
+    letter-spacing: -0.01em;
+  }
+  .brand .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(167, 139, 250, 0.14);
+    color: var(--res);
+    border: 1px solid rgba(167, 139, 250, 0.3);
+  }
+  .meta {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .wrap {
+    max-width: 1520px;
+    margin: 0 auto;
+    padding: 14px 18px 28px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+  }
+
+  /* Prompt Bar */
+  .prompt-row {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+  }
+  .prompt-row input {
+    flex: 1;
+    background: #0a0d13;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 13px;
+    padding: 9px 12px;
+    outline: none;
+  }
+  .prompt-row input:focus { border-color: var(--res); }
+  button {
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel2);
+    color: var(--text);
+    padding: 8px 13px;
+    cursor: pointer;
+    transition: all 0.12s ease;
+    white-space: nowrap;
+  }
+  button:hover { border-color: #3a4c6e; background: #1d2638; }
+  button.primary {
+    background: linear-gradient(135deg, #6366f1, #8b5cf6);
+    border-color: transparent;
+    color: #fff;
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.step {
+    background: rgba(52, 211, 153, 0.12);
+    border-color: rgba(52, 211, 153, 0.35);
+    color: var(--out);
+  }
+  button.step:hover { background: rgba(52, 211, 153, 0.2); }
+  button:disabled { opacity: 0.5; cursor: wait; }
+
+  .presets {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 8px;
+    align-items: center;
+  }
+  .presets span { color: var(--dim); font-size: 11px; margin-right: 2px; }
+  .preset {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: #0e131d;
+    color: var(--muted);
+  }
+  .preset:hover { color: var(--text); border-color: var(--res); }
+
+  /* Token Strip */
+  .tokens-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .token-chips {
+    display: flex;
+    gap: 5px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .tok-chip {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: #0d121c;
+    border: 1px solid var(--border);
+    color: var(--text);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+  }
+  .tok-chip .idx { font-size: 10px; color: var(--dim); }
+  .tok-chip:hover { border-color: var(--res); }
+  .tok-chip.active {
+    background: rgba(167, 139, 250, 0.18);
+    border-color: var(--res);
+    color: #fff;
+    box-shadow: 0 0 0 1px rgba(167, 139, 250, 0.35);
+  }
+  .summary-pills {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .stat-pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: #0d121c;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .stat-pill strong { color: var(--out); }
+  .stat-pill.track strong { color: var(--res); }
+
+  /* Charts Row */
+  .charts-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 1050px) { .charts-grid { grid-template-columns: 1fr; } }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-bottom: 8px;
+  }
+  .legend {
+    display: flex;
+    gap: 10px;
+    font-size: 11px;
+    font-weight: 500;
+    text-transform: none;
+    letter-spacing: 0;
+  }
+  .dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    margin-right: 4px;
+    vertical-align: middle;
+  }
+  svg.chart { width: 100%; height: 155px; display: block; overflow: visible; }
+
+  /* Main Split: Ladder + Microscope */
+  .workspace {
+    display: grid;
+    grid-template-columns: 390px 1fr;
+    gap: 12px;
+    align-items: start;
+  }
+  @media (max-width: 1100px) { .workspace { grid-template-columns: 1fr; } }
+
+  /* Layer Ladder */
+  .ladder {
+    max-height: 760px;
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .ladder-hdr, .ladder-row {
+    display: grid;
+    grid-template-columns: 36px 1fr 56px 52px 52px;
+    gap: 6px;
+    align-items: center;
+    padding: 4px 8px;
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .ladder-hdr {
+    color: var(--dim);
+    font-size: 10px;
+    text-transform: uppercase;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    margin-bottom: 4px;
+    position: sticky;
+    top: 0;
+    background: var(--panel);
+    z-index: 2;
+  }
+  .ladder-row {
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+  .ladder-row:hover { background: var(--panel2); }
+  .ladder-row.selected {
+    background: rgba(167, 139, 250, 0.14);
+    border-color: rgba(167, 139, 250, 0.6);
+  }
+  .l-idx { color: var(--dim); font-weight: 600; }
+  .ladder-row.selected .l-idx { color: var(--res); }
+  .l-tok {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+  .l-prob {
+    text-align: right;
+    position: relative;
+    padding-right: 4px;
+  }
+  .l-bar-bg {
+    height: 5px;
+    border-radius: 3px;
+    background: #0c1018;
+    overflow: hidden;
+    margin-top: 2px;
+  }
+  .l-bar-fill { height: 100%; border-radius: 3px; }
+  .dla-num { text-align: right; font-size: 11px; }
+  .pos { color: var(--out); }
+  .neg { color: var(--neg); }
+
+  /* Microscope */
+  .eq-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: #0d121c;
+    border: 1px solid var(--border);
+    font-family: var(--mono);
+    font-size: 12px;
+    margin-bottom: 12px;
+  }
+  .eq-tag {
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-weight: 600;
+  }
+  .eq-in { background: rgba(167, 139, 250, 0.15); color: var(--res); }
+  .eq-attn { background: rgba(56, 189, 248, 0.15); color: var(--attn); }
+  .eq-mlp { background: rgba(245, 158, 11, 0.15); color: var(--mlp); }
+  .eq-out { background: rgba(52, 211, 153, 0.15); color: var(--out); }
+
+  .stage-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 820px) { .stage-grid { grid-template-columns: 1fr; } }
+
+  .stage-box {
+    background: #0d121c;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .stage-box.attn-box { border-top: 2px solid var(--attn); }
+  .stage-box.mlp-box { border-top: 2px solid var(--mlp); }
+  .stage-box.in-box { border-top: 2px solid var(--res); }
+  .stage-box.out-box { border-top: 2px solid var(--out); }
+  .stage-box.mid-box {
+    grid-column: 1 / -1;
+    border-left: 3px solid var(--attn);
+    padding: 8px 12px;
+  }
+
+  .stage-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .stage-hdr h3 {
+    margin: 0;
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+  }
+  .vec-stats {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+
+  /* Prediction bars */
+  .pred-list { display: flex; flex-direction: column; gap: 4px; }
+  .pred-row {
+    display: grid;
+    grid-template-columns: 110px 1fr 52px;
+    gap: 8px;
+    align-items: center;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: 4px;
+  }
+  .pred-row:hover { background: rgba(255,255,255,0.04); }
+  .pred-row.tracked { background: rgba(167, 139, 250, 0.14); }
+  .pred-tok {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+  .bar-track {
+    height: 8px;
+    background: #171e2d;
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .bar-fill { height: 100%; border-radius: 4px; }
+  .pred-pct { text-align: right; color: var(--muted); font-size: 11px; }
+
+  /* Mid inline pills */
+  .mid-pills {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .mid-pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 7px;
+    border-radius: 5px;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    cursor: pointer;
+  }
+  .mid-pill:hover { border-color: var(--res); }
+  .mid-pill .p { color: var(--attn); margin-left: 5px; }
+
+  /* DLA columns */
+  .dla-cols {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .dla-col h4 {
+    margin: 0 0 4px;
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--dim);
+  }
+  .dla-item {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 4px;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .dla-item:hover { background: rgba(255,255,255,0.05); }
+
+  /* Attention weights strip */
+  .attn-strip-wrap {
+    background: #090d14;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 9px;
+  }
+  .head-tabs {
+    display: flex;
+    gap: 3px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+    align-items: center;
+  }
+  .head-tab {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: #121722;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    cursor: pointer;
+  }
+  .head-tab.active {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: var(--attn);
+    color: var(--attn);
+  }
+  .attn-toks {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .attn-tok {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 3px 6px;
+    border-radius: 5px;
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    min-width: 34px;
+  }
+  .attn-tok .w { font-size: 9.5px; color: #dbeafe; opacity: 0.85; }
+
+  /* Raw 1536-D Tensor Fingerprint Strip */
+  .fp-wrap { margin-top: 2px; }
+  .fp-lbl {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--dim);
+    margin-bottom: 3px;
+  }
+  .fp-strip {
+    display: grid;
+    grid-template-columns: repeat(48, 1fr);
+    gap: 1px;
+    height: 14px;
+    border-radius: 3px;
+    overflow: hidden;
+    background: #07090e;
+  }
+  .fp-cell { height: 100%; }
+
+  .hint {
+    font-size: 11px;
+    color: var(--dim);
+    margin-top: 4px;
+  }
+  .kbd {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span>Transformer X-Ray</span>
+    <span class="pill" id="model-pill">loading...</span>
+  </div>
+  <div class="meta" id="timing-meta">Ready</div>
+</header>
+
+<div class="wrap">
+  <!-- Prompt Input & Presets -->
+  <div class="card">
+    <div class="prompt-row">
+      <input id="prompt-input" type="text" value="The capital of Spain is" placeholder="Type any prompt to X-ray every layer..." />
+      <button class="primary" id="run-btn">Run X-Ray</button>
+      <button class="step" id="step-btn" title="Append predicted token and re-run">+ Step Token</button>
+    </div>
+    <div class="presets">
+      <span>Presets:</span>
+      <button class="preset" data-p="The capital of Spain is">Capital of Spain</button>
+      <button class="preset" data-p="When Mary and John went to the store, John gave a drink to">IOI: Mary &amp; John</button>
+      <button class="preset" data-p="Barcelona hosted the Summer Olympics in the year">Barcelona Olympics</button>
+      <button class="preset" data-p="def add(a, b):&#10;    return">Python def add</button>
+      <button class="preset" data-p="1, 2, 3, 4, 5, 6,">Pattern 1,2,3…</button>
+      <button class="preset" data-p="The opposite of hot is">Opposite of hot</button>
+    </div>
+  </div>
+
+  <!-- Token Strip -->
+  <div class="card tokens-bar">
+    <div>
+      <div class="card-title" style="margin-bottom:6px">Prompt Tokens <span style="font-weight:400;text-transform:none;color:var(--dim)">(click any token to inspect its residual stream)</span></div>
+      <div class="token-chips" id="token-chips"></div>
+    </div>
+    <div class="summary-pills">
+      <div class="stat-pill">Next token: <strong id="final-pred">—</strong></div>
+      <div class="stat-pill track">Tracking: <strong id="tracked-tok">—</strong></div>
+    </div>
+  </div>
+
+  <!-- Overview Charts -->
+  <div class="charts-grid">
+    <div class="card">
+      <div class="card-title">
+        <span>Logit Lens Probability Across Layers (E → L27)</span>
+        <span class="legend"><span><i class="dot" style="background:var(--res)"></i>P(tracked)</span></span>
+      </div>
+      <svg class="chart" id="prob-chart"></svg>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>Who Pushed the Tracked Token? (Δ Logit per Layer)</span>
+        <span class="legend">
+          <span><i class="dot" style="background:var(--attn)"></i>Attention Δ</span>
+          <span><i class="dot" style="background:var(--mlp)"></i>MLP Δ</span>
+        </span>
+      </div>
+      <svg class="chart" id="dla-chart"></svg>
+    </div>
+  </div>
+
+  <!-- Main Workspace: 28-Layer Ladder + Microscope -->
+  <div class="workspace">
+    <div class="card">
+      <div class="card-title">
+        <span>All 28 Layers (Logit Lens)</span>
+        <span class="hint" style="margin:0"><span class="kbd">↑</span> <span class="kbd">↓</span> step</span>
+      </div>
+      <div class="ladder-hdr">
+        <span>Lyr</span><span>Output Top-1</span><span style="text-align:right">Prob</span><span style="text-align:right;color:var(--attn)">AttnΔ</span><span style="text-align:right;color:var(--mlp)">MLPΔ</span>
+      </div>
+      <div class="ladder" id="ladder"></div>
+    </div>
+
+    <div class="card" id="microscope">
+      <div class="card-title">
+        <span id="micro-title">Layer Microscope</span>
+        <span class="hint" style="margin:0">Click any token in predictions/deltas to track it across all 28 layers</span>
+      </div>
+      <div class="eq-banner" id="eq-banner"></div>
+      <div class="stage-grid" id="stage-grid"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let STATE = null;
+let SELECTED_LAYER = 27;
+let SELECTED_HEAD = -1; // -1 = mean across all heads
+
+function fmtTok(s) {
+  if (s === undefined || s === null) return "";
+  return s.replace(/\n/g, "↵").replace(/\t/g, "⇥").replace(/ /g, "·");
+}
+function esc(s) {
+  return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");
+}
+function fmtPct(p) {
+  if (p >= 0.999) return "99.9%";
+  if (p >= 0.01) return (p * 100).toFixed(1) + "%";
+  if (p >= 0.0001) return (p * 100).toFixed(2) + "%";
+  return "<0.01%";
+}
+function fmtSigned(v) {
+  return (v >= 0 ? "+" : "") + v.toFixed(2);
+}
+
+async function runTrace(prompt, pos = null, trackTokenId = null) {
+  setBusy(true);
+  try {
+    const res = await fetch("/api/trace", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ prompt, pos, track_token_id: trackTokenId }),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    STATE = data;
+    SELECTED_LAYER = Math.min(SELECTED_LAYER, data.layers.length - 1);
+    renderAll();
+  } catch (e) {
+    alert("Error: " + e.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function runInspect(pos, trackTokenId = null) {
+  setBusy(true);
+  try {
+    const res = await fetch("/api/inspect", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ pos, track_token_id: trackTokenId }),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    STATE = data;
+    renderAll();
+  } catch (e) {
+    alert("Error: " + e.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
+function setBusy(b) {
+  document.getElementById("run-btn").disabled = b;
+  document.getElementById("step-btn").disabled = b;
+  document.getElementById("run-btn").textContent = b ? "Tracing…" : "Run X-Ray";
+}
+
+function renderAll() {
+  if (!STATE) return;
+  const m = STATE.model;
+  document.getElementById("model-pill").textContent =
+    `${m.id.split("/").pop()} · ${m.n_layers}L × ${m.d_model}d · ${m.n_heads}H`;
+  document.getElementById("timing-meta").textContent =
+    `trace ${STATE.timing.trace_ms}ms · lens ${STATE.timing.inspect_ms}ms · vocab ${(m.vocab_size/1000).toFixed(0)}k${m.tie_word_embeddings ? " (tied)" : ""}`;
+
+  document.getElementById("final-pred").textContent =
+    `"${fmtTok(STATE.final_prediction.token)}" (${fmtPct(STATE.final_prediction.prob)})`;
+  document.getElementById("tracked-tok").textContent = `"${fmtTok(STATE.tracked.token)}"`;
+
+  renderTokens();
+  renderProbChart();
+  renderDlaChart();
+  renderLadder();
+  renderMicroscope();
+}
+
+function renderTokens() {
+  const el = document.getElementById("token-chips");
+  el.innerHTML = STATE.tokens.map(t => `
+    <div class="tok-chip ${t.pos === STATE.selected_pos ? "active" : ""}" data-pos="${t.pos}" title="pos=${t.pos} id=${t.id}">
+      <span class="idx">${t.pos}</span>
+      <span>${esc(fmtTok(t.text))}</span>
+    </div>
+  `).join("");
+  el.querySelectorAll(".tok-chip").forEach(ch => {
+    ch.addEventListener("click", () => runInspect(Number(ch.dataset.pos), null));
+  });
+}
+
+function renderProbChart() {
+  const svg = document.getElementById("prob-chart");
+  const W = 680, H = 150, padL = 34, padR = 10, padT = 10, padB = 22;
+  const pts = [
+    { label: "E", layer: -1, p: STATE.embed.track_prob },
+    ...STATE.layers.map(l => ({ label: `L${l.layer}`, layer: l.layer, p: l.output.track_prob })),
+  ];
+  const maxP = Math.max(0.25, ...pts.map(d => d.p));
+  const xOf = i => padL + (i / (pts.length - 1)) * (W - padL - padR);
+  const yOf = p => padT + (1 - p / maxP) * (H - padT - padB);
+
+  const lineD = pts.map((d, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(d.p).toFixed(1)}`).join(" ");
+  const areaD = `${lineD} L${xOf(pts.length - 1).toFixed(1)},${yOf(0).toFixed(1)} L${xOf(0).toFixed(1)},${yOf(0).toFixed(1)} Z`;
+
+  const gridYs = [0, maxP / 2, maxP];
+  let html = `<defs><linearGradient id="pg" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.45"/>
+    <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.02"/>
+  </linearGradient></defs>`;
+
+  for (const gy of gridYs) {
+    const y = yOf(gy);
+    html += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#1e2738" stroke-dasharray="3,3"/>`;
+    html += `<text x="${padL - 5}" y="${y + 3}" text-anchor="end" fill="#5c6b84" font-size="9.5" font-family="monospace">${(gy*100).toFixed(0)}%</text>`;
+  }
+
+  html += `<path d="${areaD}" fill="url(#pg)"/>`;
+  html += `<path d="${lineD}" fill="none" stroke="#a78bfa" stroke-width="2.2"/>`;
+
+  pts.forEach((d, i) => {
+    const x = xOf(i), y = yOf(d.p);
+    const sel = d.layer === SELECTED_LAYER;
+    if (d.layer >= 0) {
+      html += `<circle cx="${x}" cy="${y}" r="${sel ? 5 : 3}" fill="${sel ? "#fff" : "#a78bfa"}" stroke="#a78bfa" stroke-width="${sel ? 2.5 : 0}" style="cursor:pointer" data-l="${d.layer}"><title>${d.label}: ${fmtPct(d.p)}</title></circle>`;
+    }
+    if (i === 0 || d.layer % 4 === 0 || d.layer === STATE.layers.length - 1) {
+      html += `<text x="${x}" y="${H - 5}" text-anchor="middle" fill="${sel ? "#fff" : "#5c6b84"}" font-size="9.5" font-family="monospace">${d.label}</text>`;
+    }
+  });
+
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = html;
+  svg.querySelectorAll("circle[data-l]").forEach(c => {
+    c.addEventListener("click", () => selectLayer(Number(c.dataset.l)));
+  });
+}
+
+function renderDlaChart() {
+  const svg = document.getElementById("dla-chart");
+  const W = 680, H = 150, padL = 34, padR = 10, padT = 10, padB = 22;
+  const n = STATE.layers.length;
+  const vals = STATE.layers.flatMap(l => [l.attn.track_dla, l.mlp.track_dla]);
+  const maxAbs = Math.max(0.5, ...vals.map(Math.abs));
+  const midY = padT + (H - padT - padB) / 2;
+  const halfH = (H - padT - padB) / 2;
+  const groupW = (W - padL - padR) / n;
+  const barW = Math.max(3, groupW * 0.36);
+
+  let html = `<line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="#2d3a54" stroke-width="1"/>`;
+  html += `<text x="${padL - 5}" y="${padT + 6}" text-anchor="end" fill="#5c6b84" font-size="9.5" font-family="monospace">+${maxAbs.toFixed(1)}</text>`;
+  html += `<text x="${padL - 5}" y="${midY + 3}" text-anchor="end" fill="#5c6b84" font-size="9.5" font-family="monospace">0</text>`;
+  html += `<text x="${padL - 5}" y="${H - padB}" text-anchor="end" fill="#5c6b84" font-size="9.5" font-family="monospace">-${maxAbs.toFixed(1)}</text>`;
+
+  STATE.layers.forEach((l, i) => {
+    const gx = padL + i * groupW;
+    const sel = i === SELECTED_LAYER;
+    if (sel) {
+      html += `<rect x="${gx}" y="${padT}" width="${groupW}" height="${H - padT - padB}" fill="rgba(167,139,250,0.12)" rx="3"/>`;
+    }
+    const aH = (Math.abs(l.attn.track_dla) / maxAbs) * halfH;
+    const aY = l.attn.track_dla >= 0 ? midY - aH : midY;
+    const mH = (Math.abs(l.mlp.track_dla) / maxAbs) * halfH;
+    const mY = l.mlp.track_dla >= 0 ? midY - mH : midY;
+
+    html += `<rect x="${(gx + groupW*0.1).toFixed(1)}" y="${aY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, aH).toFixed(1)}" fill="#38bdf8" rx="1.5" style="cursor:pointer" data-l="${i}"><title>L${i} Attn Δ: ${fmtSigned(l.attn.track_dla)}</title></rect>`;
+    html += `<rect x="${(gx + groupW*0.1 + barW + 1.5).toFixed(1)}" y="${mY.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, mH).toFixed(1)}" fill="#f59e0b" rx="1.5" style="cursor:pointer" data-l="${i}"><title>L${i} MLP Δ: ${fmtSigned(l.mlp.track_dla)}</title></rect>`;
+
+    if (i % 4 === 0 || i === n - 1) {
+      html += `<text x="${(gx + groupW/2).toFixed(1)}" y="${H - 5}" text-anchor="middle" fill="${sel ? "#fff" : "#5c6b84"}" font-size="9.5" font-family="monospace">L${i}</text>`;
+    }
+  });
+
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = html;
+  svg.querySelectorAll("rect[data-l]").forEach(r => {
+    r.addEventListener("click", () => selectLayer(Number(r.dataset.l)));
+  });
+}
+
+function renderLadder() {
+  const el = document.getElementById("ladder");
+  el.innerHTML = STATE.layers.map(l => {
+    const top1 = l.output.top[0];
+    const sel = l.layer === SELECTED_LAYER;
+    const aCls = l.attn.track_dla >= 0.05 ? "pos" : (l.attn.track_dla <= -0.05 ? "neg" : "");
+    const mCls = l.mlp.track_dla >= 0.05 ? "pos" : (l.mlp.track_dla <= -0.05 ? "neg" : "");
+    const barColor = top1.id === STATE.tracked.id ? "var(--out)" : "var(--res)";
+    return `
+      <div class="ladder-row ${sel ? "selected" : ""}" data-l="${l.layer}">
+        <span class="l-idx">L${l.layer}</span>
+        <div>
+          <div class="l-tok">${esc(fmtTok(top1.token))}</div>
+          <div class="l-bar-bg"><div class="l-bar-fill" style="width:${Math.max(2, top1.prob*100).toFixed(1)}%;background:${barColor}"></div></div>
+        </div>
+        <span class="l-prob">${fmtPct(top1.prob)}</span>
+        <span class="dla-num ${aCls}">${fmtSigned(l.attn.track_dla)}</span>
+        <span class="dla-num ${mCls}">${fmtSigned(l.mlp.track_dla)}</span>
+      </div>
+    `;
+  }).join("");
+
+  el.querySelectorAll(".ladder-row").forEach(row => {
+    row.addEventListener("click", () => selectLayer(Number(row.dataset.l)));
+  });
+}
+
+function renderFingerprint(vec, label) {
+  const maxAbs = Math.max(0.05, ...vec.bins.map(Math.abs));
+  const cells = vec.bins.map((v, i) => {
+    const mag = Math.min(1, Math.abs(v) / maxAbs);
+    const alpha = (0.12 + mag * 0.88).toFixed(2);
+    const color = v >= 0 ? `rgba(52, 211, 153, ${alpha})` : `rgba(251, 113, 133, ${alpha})`;
+    return `<div class="fp-cell" style="background:${color}" title="dims ${i*32}..${(i+1)*32-1}: mean ${v}"></div>`;
+  }).join("");
+  return `
+    <div class="fp-wrap">
+      <div class="fp-lbl">
+        <span>${label} (1536-D vector → 48 slices)</span>
+        <span>‖v‖=${vec.norm} · rms=${vec.rms} · [${vec.min}, ${vec.max}]</span>
+      </div>
+      <div class="fp-strip">${cells}</div>
+    </div>
+  `;
+}
+
+function renderPredList(preds, barColor) {
+  return `<div class="pred-list">` + preds.map(p => {
+    const isTr = p.id === STATE.tracked.id;
+    return `
+      <div class="pred-row ${isTr ? "tracked" : ""}" data-track-id="${p.id}" title="Click to track '${esc(fmtTok(p.token))}' across all 28 layers (logit=${p.logit})">
+        <span class="pred-tok">${esc(fmtTok(p.token))}</span>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.max(1.5, p.prob*100).toFixed(1)}%;background:${isTr ? "var(--out)" : barColor}"></div></div>
+        <span class="pred-pct">${fmtPct(p.prob)}</span>
+      </div>
+    `;
+  }).join("") + `</div>`;
+}
+
+function renderDlaCols(pushed, suppressed) {
+  const mk = (arr, cls) => arr.map(x => `
+    <div class="dla-item" data-track-id="${x.id}" title="Click to track '${esc(fmtTok(x.token))}'">
+      <span>${esc(fmtTok(x.token))}</span>
+      <span class="${cls}">${fmtSigned(x.delta_logit)}</span>
+    </div>
+  `).join("");
+  return `
+    <div class="dla-cols">
+      <div class="dla-col"><h4>▲ Pushed Up</h4>${mk(pushed, "pos")}</div>
+      <div class="dla-col"><h4>▼ Suppressed</h4>${mk(suppressed, "neg")}</div>
+    </div>
+  `;
+}
+
+function renderAttnStrip(attn) {
+  const nHeads = attn.weights_heads.length;
+  const weights = SELECTED_HEAD < 0 ? attn.weights_mean : attn.weights_heads[SELECTED_HEAD];
+  const maxW = Math.max(0.05, ...weights);
+  const tabs = [
+    `<button class="head-tab ${SELECTED_HEAD < 0 ? "active" : ""}" data-h="-1">Mean (${nHeads}H)</button>`,
+    ...Array.from({ length: nHeads }, (_, h) =>
+      `<button class="head-tab ${SELECTED_HEAD === h ? "active" : ""}" data-h="${h}">H${h}</button>`
+    ),
+  ].join("");
+
+  const toks = weights.map((w, idx) => {
+    const alpha = (0.06 + (w / maxW) * 0.72).toFixed(2);
+    const t = STATE.tokens[idx];
+    return `
+      <div class="attn-tok" style="background:rgba(56,189,248,${alpha})" title="pos ${idx} '${esc(fmtTok(t.text))}': ${(w*100).toFixed(1)}%">
+        <span>${esc(fmtTok(t.text))}</span>
+        <span class="w">${(w*100).toFixed(0)}%</span>
+      </div>
+    `;
+  }).join("");
+
+  return `
+    <div class="attn-strip-wrap">
+      <div class="head-tabs">${tabs}</div>
+      <div class="attn-toks">${toks}</div>
+    </div>
+  `;
+}
+
+function renderMicroscope() {
+  const l = STATE.layers[SELECTED_LAYER];
+  const tokText = fmtTok(STATE.tokens[STATE.selected_pos].text);
+  document.getElementById("micro-title").textContent =
+    `Layer ${l.layer} Microscope — Token #${STATE.selected_pos} "${tokText}"`;
+
+  const dp = l.output.track_prob - l.input.track_prob;
+  const dpSign = dp >= 0 ? "+" : "";
+  document.getElementById("eq-banner").innerHTML = `
+    <span class="eq-tag eq-in">x_in (${fmtPct(l.input.track_prob)})</span>
+    <span>+</span>
+    <span class="eq-tag eq-attn">Δ_attn (${fmtSigned(l.attn.track_dla)})</span>
+    <span>→</span>
+    <span style="color:var(--muted)">x_mid (${fmtPct(l.mid.track_prob)})</span>
+    <span>+</span>
+    <span class="eq-tag eq-mlp">Δ_mlp (${fmtSigned(l.mlp.track_dla)})</span>
+    <span>→</span>
+    <span class="eq-tag eq-out">x_out (${fmtPct(l.output.track_prob)} · ${dpSign}${(dp*100).toFixed(1)}pp)</span>
+  `;
+
+  const midPills = l.mid.top.map(p =>
+    `<span class="mid-pill" data-track-id="${p.id}">${esc(fmtTok(p.token))}<span class="p">${fmtPct(p.prob)}</span></span>`
+  ).join("");
+
+  const grid = document.getElementById("stage-grid");
+  grid.innerHTML = `
+    <div class="stage-box in-box">
+      <div class="stage-hdr">
+        <h3 style="color:var(--res)">1. Input Residual (x_in)</h3>
+        <span class="vec-stats">from ${l.layer === 0 ? "Embed" : "Layer " + (l.layer - 1)}</span>
+      </div>
+      ${renderPredList(l.input.top, "var(--res)")}
+      ${renderFingerprint(l.input.vec, "x_in")}
+    </div>
+
+    <div class="stage-box attn-box">
+      <div class="stage-hdr">
+        <h3 style="color:var(--attn)">2. + Attention Delta (Δ_attn)</h3>
+        <span class="vec-stats">cos(x_in)=${l.attn.cos_to_input} · Δtrack=${fmtSigned(l.attn.track_dla)}</span>
+      </div>
+      ${renderAttnStrip(l.attn)}
+      ${renderDlaCols(l.attn.pushed, l.attn.suppressed)}
+      ${renderFingerprint(l.attn.vec, "Δ_attn")}
+    </div>
+
+    <div class="stage-box mid-box">
+      <div class="stage-hdr">
+        <h3 style="color:var(--muted)">3. Post-Attention Residual (x_mid = x_in + Δ_attn) — before MLP</h3>
+        <span class="vec-stats">‖x_mid‖=${l.mid.vec.norm} · P("${esc(fmtTok(STATE.tracked.token))}")=${fmtPct(l.mid.track_prob)}</span>
+      </div>
+      <div class="mid-pills">${midPills}</div>
+    </div>
+
+    <div class="stage-box mlp-box">
+      <div class="stage-hdr">
+        <h3 style="color:var(--mlp)">4. + MLP Delta (Δ_mlp)</h3>
+        <span class="vec-stats">cos(x_mid)=${l.mlp.cos_to_mid} · Δtrack=${fmtSigned(l.mlp.track_dla)}</span>
+      </div>
+      ${renderDlaCols(l.mlp.pushed, l.mlp.suppressed)}
+      ${renderFingerprint(l.mlp.vec, "Δ_mlp")}
+    </div>
+
+    <div class="stage-box out-box">
+      <div class="stage-hdr">
+        <h3 style="color:var(--out)">5. Output Residual (x_out = x_mid + Δ_mlp)</h3>
+        <span class="vec-stats">entropy=${l.output.entropy_bits} bits</span>
+      </div>
+      ${renderPredList(l.output.top, "var(--out)")}
+      ${renderFingerprint(l.output.vec, "x_out")}
+    </div>
+  `;
+
+  grid.querySelectorAll("[data-track-id]").forEach(el => {
+    el.addEventListener("click", () => runInspect(STATE.selected_pos, Number(el.dataset.trackId)));
+  });
+  grid.querySelectorAll(".head-tab").forEach(btn => {
+    btn.addEventListener("click", () => {
+      SELECTED_HEAD = Number(btn.dataset.h);
+      renderMicroscope();
+    });
+  });
+}
+
+function selectLayer(l) {
+  SELECTED_LAYER = Math.max(0, Math.min(l, STATE.layers.length - 1));
+  renderProbChart();
+  renderDlaChart();
+  renderLadder();
+  renderMicroscope();
+}
+
+// Event bindings
+document.getElementById("run-btn").addEventListener("click", () => {
+  runTrace(document.getElementById("prompt-input").value);
+});
+document.getElementById("prompt-input").addEventListener("keydown", e => {
+  if (e.key === "Enter") runTrace(e.target.value);
+});
+document.getElementById("step-btn").addEventListener("click", () => {
+  if (!STATE) return;
+  const inp = document.getElementById("prompt-input");
+  inp.value = inp.value + STATE.final_prediction.token;
+  runTrace(inp.value);
+});
+document.querySelectorAll(".preset").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const p = btn.dataset.p;
+    document.getElementById("prompt-input").value = p;
+    runTrace(p);
+  });
+});
+document.addEventListener("keydown", e => {
+  if (document.activeElement && document.activeElement.tagName === "INPUT") return;
+  if (!STATE) return;
+  if (e.key === "ArrowDown") { e.preventDefault(); selectLayer(SELECTED_LAYER + 1); }
+  if (e.key === "ArrowUp")   { e.preventDefault(); selectLayer(SELECTED_LAYER - 1); }
+});
+
+// Boot with default prompt
+runTrace(document.getElementById("prompt-input").value);
+</script>
+</body>
+</html>
