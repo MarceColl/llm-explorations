@@ -1,13 +1,13 @@
-# `transformer-xray` — Interactive Logit Lens & Residual Stream Inspector
+# `transformer-xray` — Interactive Logit Lens, Neurons, Heads & Live Ablation
 
-A lightweight local web UI that runs **`Qwen2.5-1.5B-Instruct-4bit`** live on Apple Silicon (MLX) and lets you inspect **every single layer's input, Attention delta, post-attention mid state, MLP delta, and output** in ~100ms.
+A lightweight local web app that runs **`Qwen2.5-1.5B-Instruct-4bit`** live on Apple Silicon (MLX) and opens the lid on **every single layer (`L0..L27`)** in ~25–150ms.
 
-## What you can see live
-- **Logit Lens (Layers `E → L27`):** Project every layer's residual vector through `RMSNorm + lm_head` to watch raw tokens turn into meaning and next-token predictions.
-- **Direct Logit Attribution (`Δ_attn` vs `Δ_mlp`):** See which layers — and whether **Attention** or **MLP** — pushed the winning token up (`+`) or suppressed alternatives (`-`).
-- **Attention Head Inspector (`Mean` + `H0..H11`):** See which earlier tokens each attention head is actually reading from.
-- **Raw `1,536`-D Tensor Fingerprints:** Signed 48-slice heatmaps + `‖v‖`, `rms`, `min/max`, and cosine similarity for `x_in`, `Δ_attn`, `Δ_mlp`, and `x_out`.
-- **Click any token** in the prompt strip (~10ms cached switch) or click **+ Step Token** to watch generation one token at a time.
+## What you can inspect live
+- **Residual Stream & Logit Lens (`E → L27`):** Watch `x_in → +Δ_attn → x_mid → +Δ_mlp → x_out` evolve layer by layer with Top-5 predictions, probabilities, and signed `1,536`-D tensor fingerprints.
+- **Per-Head Attention Writes (`H0..H11`):** Exact decomposition `Δ_attn = Δ_H0 + … + Δ_H11` showing which token each head stared at, `‖Δ_Hi‖`, and which exact words each head pushed `+` / `-`.
+- **Top Firing SwiGLU MLP Neurons (inside `8,960` neurons):** Live sparsity breakdown + the top 8 firing neurons and the exact vocabulary directions their `W_down` columns write onto the residual bus.
+- **Full `T × T` Causal Attention Matrix:** Sentence-wide attention heatmap (toggle `Mean` or any individual head `H0..H11`).
+- **Live "Pull the Plug" Ablation:** Mute any layer's Attention, MLP, whole layer, or single head `L.H` and see exact **Baseline vs Ablated** probability diffs in ~25ms.
 
 ## Quickstart
 

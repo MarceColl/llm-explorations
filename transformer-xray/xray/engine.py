@@ -1,14 +1,41 @@
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
+import mlx.nn as nn
 import mlx_lm
 
 DEFAULT_MODEL_ID = "mlx-community/Qwen2.5-1.5B-Instruct-4bit"
+
+
+@dataclass(frozen=True, slots=True)
+class AblationSpec:
+    mute_attn: frozenset[int] = frozenset()
+    mute_mlp: frozenset[int] = frozenset()
+    mute_heads: frozenset[tuple[int, int]] = frozenset()  # (layer_idx, head_idx)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any] | None) -> AblationSpec:
+        if not raw:
+            return cls()
+        return cls(
+            mute_attn=frozenset(int(x) for x in raw.get("mute_attn", [])),
+            mute_mlp=frozenset(int(x) for x in raw.get("mute_mlp", [])),
+            mute_heads=frozenset((int(pair[0]), int(pair[1])) for pair in raw.get("mute_heads", [])),
+        )
+
+    def is_empty(self) -> bool:
+        return not (self.mute_attn or self.mute_mlp or self.mute_heads)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mute_attn": sorted(self.mute_attn),
+            "mute_mlp": sorted(self.mute_mlp),
+            "mute_heads": [[l, h] for l, h in sorted(self.mute_heads)],
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,24 +43,25 @@ class CachedRun:
     prompt: str
     token_ids: tuple[int, ...]
     token_texts: tuple[str, ...]
-    # Each list has length n_layers (28) of float32 arrays [T, D]
+    ablation: AblationSpec
+    # Each tuple has length n_layers (28) of float32 arrays [T, D]
     x_in: tuple[mx.array, ...]
     attn_delta: tuple[mx.array, ...]
     x_mid: tuple[mx.array, ...]
     mlp_delta: tuple[mx.array, ...]
     x_out: tuple[mx.array, ...]
-    # Length n_layers of float32 arrays [n_heads, T, T]
+    # Length n_layers: [n_heads, T, T] float32 and [n_heads, T, head_dim] float16
     attn_weights: tuple[mx.array, ...]
+    head_outputs: tuple[mx.array, ...]
     trace_ms: float
 
 
 def _pretty_token(tokenizer: Any, tid: int) -> str:
-    txt = tokenizer.decode([tid])
-    return txt
+    return tokenizer.decode([tid])
 
 
 def _fingerprint(vec_f32: mx.array, bins: int = 48) -> dict[str, Any]:
-    """Downsample a [D] float vector into `bins` signed chunk means + summary stats for visual display."""
+    """Downsample a [D] float vector into `bins` signed chunk means + summary stats."""
     d = int(vec_f32.shape[0])
     step = max(1, d // bins)
     trimmed = vec_f32[: step * bins].reshape(bins, step)
@@ -58,8 +86,16 @@ def _cosine(a: mx.array, b: mx.array) -> float:
     return round(float(val.item()), 3)
 
 
+def _topk_rows(mat: mx.array, k: int, largest: bool = True) -> tuple[mx.array, mx.array]:
+    signed = mat if largest else -mat
+    idx = mx.argpartition(signed, kth=-k, axis=-1)[:, -k:]
+    vals = mx.take_along_axis(mat, idx, axis=-1)
+    order = mx.argsort(-vals if largest else vals, axis=-1)
+    return mx.take_along_axis(idx, order, axis=-1), mx.take_along_axis(vals, order, axis=-1)
+
+
 class QwenXRayEngine:
-    """Layer-by-layer residual stream, Logit Lens, Direct Logit Attribution, and attention inspector."""
+    """Layer-by-layer residual stream, Logit Lens, Direct Logit Attribution, neuron & head inspector."""
 
     def __init__(self, model_id: str = DEFAULT_MODEL_ID) -> None:
         self.model_id = model_id
@@ -70,9 +106,12 @@ class QwenXRayEngine:
         self.d_model = int(self.model.args.hidden_size)
         self.n_heads = int(self.model.args.num_attention_heads)
         self.n_kv_heads = int(self.model.args.num_key_value_heads)
+        self.head_dim = self.d_model // self.n_heads
+        self.intermediate_size = int(self.model.args.intermediate_size)
         self.vocab_size = int(self.model.args.vocab_size)
         self.tie_word_embeddings = bool(self.model.args.tie_word_embeddings)
         self._last_run: CachedRun | None = None
+        self._baseline_run: CachedRun | None = None
 
     def _lm_head(self, h: mx.array) -> mx.array:
         if self.tie_word_embeddings:
@@ -85,7 +124,7 @@ class QwenXRayEngine:
         return self._lm_head(normed).astype(mx.float32)
 
     def _project_delta_dla(self, delta_f32: mx.array, ref_state_f32: mx.array) -> mx.array:
-        """Direct Logit Attribution: linear contribution of `delta` scaled by ref_state's final RMSNorm scale."""
+        """Direct Logit Attribution: linear contribution of `delta` scaled by ref_state's final RMSNorm."""
         eps = float(self.model.args.rms_norm_eps)
         inv_rms = mx.rsqrt(mx.mean(ref_state_f32 * ref_state_f32, axis=-1, keepdims=True) + eps)
         norm_w = self.model.model.norm.weight.astype(mx.float32)
@@ -93,9 +132,13 @@ class QwenXRayEngine:
         return self._lm_head(scaled).astype(mx.float32)
 
     def _run_attention_with_weights(
-        self, attn: Any, x_norm: mx.array, causal_mask: mx.array
-    ) -> tuple[mx.array, mx.array]:
-        """Exact Qwen2 Attention returning (attn_delta [1, T, D], weights [n_heads, T, T])."""
+        self,
+        attn: Any,
+        x_norm: mx.array,
+        causal_mask: mx.array,
+        muted_heads: frozenset[int] = frozenset(),
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Exact Qwen2 Attention returning (attn_delta [1, T, D], weights [H, T, T], head_out [H, T, Hd])."""
         b, t, _ = x_norm.shape
         q = attn.q_proj(x_norm).reshape(b, t, attn.n_heads, -1).transpose(0, 2, 1, 3)
         k = attn.k_proj(x_norm).reshape(b, t, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
@@ -111,12 +154,32 @@ class QwenXRayEngine:
 
         scores = (q.astype(mx.float32) @ k.astype(mx.float32).transpose(0, 1, 3, 2)) * attn.scale
         scores = scores + causal_mask
-        weights = mx.softmax(scores, axis=-1)  # [1, n_heads, T, T]
-        out = (weights.astype(v.dtype) @ v).transpose(0, 2, 1, 3).reshape(b, t, -1)
-        delta = attn.o_proj(out)
-        return delta, weights[0]
+        weights = mx.softmax(scores, axis=-1)  # [1, H, T, T]
+        head_out = weights.astype(v.dtype) @ v  # [1, H, T, Hd]
 
-    def trace_prompt(self, prompt: str, *, max_tokens: int = 64) -> CachedRun:
+        if muted_heads:
+            head_mask = mx.array(
+                [0.0 if h in muted_heads else 1.0 for h in range(attn.n_heads)],
+                dtype=head_out.dtype,
+            )[None, :, None, None]
+            head_out = head_out * head_mask
+
+        merged = head_out.transpose(0, 2, 1, 3).reshape(b, t, -1)
+        delta = attn.o_proj(merged)
+        return delta, weights[0], head_out[0]
+
+    def trace_prompt(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = 64,
+        ablation: AblationSpec | None = None,
+    ) -> CachedRun:
+        ab = ablation or AblationSpec()
+        # Keep an unablated baseline cached for the same prompt so the UI can show Before vs After diffs!
+        if not ab.is_empty() and (self._baseline_run is None or self._baseline_run.prompt != prompt):
+            self.trace_prompt(prompt, max_tokens=max_tokens, ablation=AblationSpec())
+
         t0 = time.perf_counter()
         ids = list(self.tokenizer.encode(prompt))
         if not ids:
@@ -125,7 +188,7 @@ class QwenXRayEngine:
         tok_texts = tuple(_pretty_token(self.tokenizer, tid) for tid in ids)
         t_len = len(ids)
 
-        x = self.model.model.embed_tokens(mx.array([ids], dtype=mx.int32))  # [1, T, D]
+        x = self.model.model.embed_tokens(mx.array([ids], dtype=mx.int32))
         causal_mask = mx.triu(mx.full((t_len, t_len), -1e9, dtype=mx.float32), k=1)[None, None, :, :]
 
         x_in_list: list[mx.array] = []
@@ -134,14 +197,23 @@ class QwenXRayEngine:
         mlp_d_list: list[mx.array] = []
         x_out_list: list[mx.array] = []
         attn_w_list: list[mx.array] = []
+        head_o_list: list[mx.array] = []
 
-        for layer in self.model.model.layers:
+        for l_idx, layer in enumerate(self.model.model.layers):
             x_in_list.append(x[0].astype(mx.float32))
-            a_delta, a_weights = self._run_attention_with_weights(
-                layer.self_attn, layer.input_layernorm(x), causal_mask
+            muted_h = frozenset(h for (li, h) in ab.mute_heads if li == l_idx)
+            a_delta, a_weights, h_out_heads = self._run_attention_with_weights(
+                layer.self_attn, layer.input_layernorm(x), causal_mask, muted_heads=muted_h
             )
+            if l_idx in ab.mute_attn:
+                a_delta = mx.zeros_like(a_delta)
+                h_out_heads = mx.zeros_like(h_out_heads)
             h_mid = x + a_delta
-            m_delta = layer.mlp(layer.post_attention_layernorm(h_mid))
+
+            if l_idx in ab.mute_mlp:
+                m_delta = mx.zeros_like(h_mid)
+            else:
+                m_delta = layer.mlp(layer.post_attention_layernorm(h_mid))
             h_out = h_mid + m_delta
 
             attn_d_list.append(a_delta[0].astype(mx.float32))
@@ -149,23 +221,28 @@ class QwenXRayEngine:
             mlp_d_list.append(m_delta[0].astype(mx.float32))
             x_out_list.append(h_out[0].astype(mx.float32))
             attn_w_list.append(a_weights)
+            head_o_list.append(h_out_heads)
             x = h_out
 
-        mx.eval(*x_in_list, *attn_d_list, *x_mid_list, *mlp_d_list, *x_out_list, *attn_w_list)
+        mx.eval(*x_in_list, *attn_d_list, *x_mid_list, *mlp_d_list, *x_out_list, *attn_w_list, *head_o_list)
         trace_ms = (time.perf_counter() - t0) * 1000
         run = CachedRun(
             prompt=prompt,
             token_ids=tuple(ids),
             token_texts=tok_texts,
+            ablation=ab,
             x_in=tuple(x_in_list),
             attn_delta=tuple(attn_d_list),
             x_mid=tuple(x_mid_list),
             mlp_delta=tuple(mlp_d_list),
             x_out=tuple(x_out_list),
             attn_weights=tuple(attn_w_list),
+            head_outputs=tuple(head_o_list),
             trace_ms=trace_ms,
         )
         self._last_run = run
+        if ab.is_empty():
+            self._baseline_run = run
         return run
 
     def inspect_position(
@@ -184,52 +261,56 @@ class QwenXRayEngine:
         t0 = time.perf_counter()
         n = self.n_layers
 
-        # Gather [n, D] tensors for this token position across all layers
         xin = mx.stack([run.x_in[i][pos] for i in range(n)], axis=0)
         ad = mx.stack([run.attn_delta[i][pos] for i in range(n)], axis=0)
         xmid = mx.stack([run.x_mid[i][pos] for i in range(n)], axis=0)
         md = mx.stack([run.mlp_delta[i][pos] for i in range(n)], axis=0)
         xout = mx.stack([run.x_out[i][pos] for i in range(n)], axis=0)
 
-        # Batched Logit Lens for x_in[0], x_mid[0..n-1], x_out[0..n-1]
-        # Note: x_in[i] == x_out[i-1] for i > 0! So we only project embed(x_in[0]) + x_mid + x_out = 2n + 1 rows!
         lens_inputs = mx.concatenate([xin[:1], xmid, xout], axis=0)  # [2n + 1, D]
-        lens_logits = self._project_normed(lens_inputs)  # [2n + 1, V]
+        lens_logits = self._project_normed(lens_inputs)
         lens_probs = mx.softmax(lens_logits, axis=-1)
 
-        # Direct Logit Attribution for attn_delta and mlp_delta (scaled by final state's RMSNorm scale)
         final_ref = mx.broadcast_to(xout[-1:], (n, self.d_model))
-        attn_dla = self._project_delta_dla(ad, final_ref)  # [n, V]
-        mlp_dla = self._project_delta_dla(md, final_ref)  # [n, V]
+        attn_dla = self._project_delta_dla(ad, final_ref)
+        mlp_dla = self._project_delta_dla(md, final_ref)
 
-        # Pick tracked token (default: final Layer-27 top-1 prediction)
+        # If ablated, default tracked token to the BASELINE winner so you immediately see what broke!
+        baseline_info: dict[str, Any] | None = None
+        if not run.ablation.is_empty() and self._baseline_run is not None and self._baseline_run.prompt == run.prompt:
+            base_final_logits = self._project_normed(self._baseline_run.x_out[-1][pos : pos + 1])[0]
+            base_final_probs = mx.softmax(base_final_logits, axis=-1)
+            base_top_id = int(mx.argmax(base_final_probs).item())
+            if track_token_id is None:
+                track_token_id = base_top_id
+            base_track_prob = float(base_final_probs[track_token_id].item())
+            base_top_prob = float(base_final_probs[base_top_id].item())
+            baseline_info = {
+                "top_token": {
+                    "id": base_top_id,
+                    "token": _pretty_token(self.tokenizer, base_top_id),
+                    "prob": round(base_top_prob, 5),
+                },
+                "track_prob": round(base_track_prob, 5),
+            }
+
         final_probs = lens_probs[-1]
         if track_token_id is None:
             track_token_id = int(mx.argmax(final_probs).item())
         track_token_text = _pretty_token(self.tokenizer, track_token_id)
 
-        # Extract top-k indices & values on GPU using argpartition for speed!
-        def topk_rows(mat: mx.array, k: int, largest: bool = True) -> tuple[mx.array, mx.array]:
-            signed = mat if largest else -mat
-            idx = mx.argpartition(signed, kth=-k, axis=-1)[:, -k:]
-            vals = mx.take_along_axis(mat, idx, axis=-1)
-            order = mx.argsort(-vals if largest else vals, axis=-1)
-            return mx.take_along_axis(idx, order, axis=-1), mx.take_along_axis(vals, order, axis=-1)
-
-        lens_top_i, lens_top_p = topk_rows(lens_probs, top_k, largest=True)
+        lens_top_i, lens_top_p = _topk_rows(lens_probs, top_k, largest=True)
         lens_top_l = mx.take_along_axis(lens_logits, lens_top_i, axis=-1)
 
-        ad_pos_i, ad_pos_v = topk_rows(attn_dla, 4, largest=True)
-        ad_neg_i, ad_neg_v = topk_rows(attn_dla, 4, largest=False)
-        md_pos_i, md_pos_v = topk_rows(mlp_dla, 4, largest=True)
-        md_neg_i, md_neg_v = topk_rows(mlp_dla, 4, largest=False)
+        ad_pos_i, ad_pos_v = _topk_rows(attn_dla, 4, largest=True)
+        ad_neg_i, ad_neg_v = _topk_rows(attn_dla, 4, largest=False)
+        md_pos_i, md_pos_v = _topk_rows(mlp_dla, 4, largest=True)
+        md_neg_i, md_neg_v = _topk_rows(mlp_dla, 4, largest=False)
 
-        # Tracked token probability & logit across all layers + DLA contributions
         track_probs_all = lens_probs[:, track_token_id]
         track_attn_dla = attn_dla[:, track_token_id]
         track_mlp_dla = mlp_dla[:, track_token_id]
 
-        # Entropy of output distribution per layer (bits)
         out_probs = lens_probs[1 + n :]
         entropies = -mx.sum(out_probs * mx.log2(mx.maximum(out_probs, 1e-12)), axis=-1)
 
@@ -240,9 +321,7 @@ class QwenXRayEngine:
             track_probs_all, track_attn_dla, track_mlp_dla, entropies,
         )
 
-        lt_i = lens_top_i.tolist()
-        lt_p = lens_top_p.tolist()
-        lt_l = lens_top_l.tolist()
+        lt_i, lt_p, lt_l = lens_top_i.tolist(), lens_top_p.tolist(), lens_top_l.tolist()
         ap_i, ap_v = ad_pos_i.tolist(), ad_pos_v.tolist()
         an_i, an_v = ad_neg_i.tolist(), ad_neg_v.tolist()
         mp_i, mp_v = md_pos_i.tolist(), md_pos_v.tolist()
@@ -279,8 +358,7 @@ class QwenXRayEngine:
             mid_row = 1 + i
             out_row = 1 + n + i
 
-            # Attention weights for this token looking at 0..pos
-            w_heads = run.attn_weights[i][:, pos, : pos + 1]  # [n_heads, pos+1]
+            w_heads = run.attn_weights[i][:, pos, : pos + 1]
             w_mean = mx.mean(w_heads, axis=0)
             mx.eval(w_heads, w_mean)
 
@@ -332,10 +410,13 @@ class QwenXRayEngine:
                 "d_model": self.d_model,
                 "n_heads": self.n_heads,
                 "n_kv_heads": self.n_kv_heads,
+                "intermediate_size": self.intermediate_size,
                 "vocab_size": self.vocab_size,
                 "tie_word_embeddings": self.tie_word_embeddings,
             },
             "prompt": run.prompt,
+            "ablation": run.ablation.to_dict(),
+            "baseline": baseline_info,
             "tokens": [
                 {"pos": idx, "id": tid, "text": txt}
                 for idx, (tid, txt) in enumerate(zip(run.token_ids, run.token_texts))
@@ -353,4 +434,154 @@ class QwenXRayEngine:
                 "trace_ms": round(run.trace_ms, 1),
                 "inspect_ms": round(inspect_ms, 1),
             },
+        }
+
+    def inspect_layer_internals(
+        self,
+        layer_idx: int,
+        *,
+        pos: int | None = None,
+        track_token_id: int | None = None,
+        top_neurons: int = 8,
+    ) -> dict[str, Any]:
+        """Deep dive inside one layer: exact per-head writes (H0..H11), top firing MLP neurons, and T×T matrix."""
+        if self._last_run is None:
+            raise ValueError("No traced prompt cached yet.")
+        run = self._last_run
+        t_len = len(run.token_ids)
+        pos = (t_len - 1) if pos is None else max(0, min(pos, t_len - 1))
+        layer_idx = max(0, min(layer_idx, self.n_layers - 1))
+        layer = self.model.model.layers[layer_idx]
+
+        t0 = time.perf_counter()
+        final_ref_1 = run.x_out[-1][pos : pos + 1]  # [1, D]
+        if track_token_id is None:
+            fp = mx.softmax(self._project_normed(final_ref_1)[0], axis=-1)
+            track_token_id = int(mx.argmax(fp).item())
+
+        # 1. Exact Per-Head Attention Residual Contributions: Δ_attn = sum(Δ_H0 .. Δ_H11)
+        h_pos = run.head_outputs[layer_idx][:, pos, :]  # [H, Hd]
+        eye_h = mx.eye(self.n_heads, dtype=h_pos.dtype)[:, :, None]  # [H, H, 1]
+        # Block-diagonal [H, H, Hd] -> [H, D] so each row keeps ONLY head h!
+        head_blocks = (eye_h * h_pos[None, :, :]).reshape(self.n_heads, self.d_model)
+        head_deltas = layer.self_attn.o_proj(head_blocks).astype(mx.float32)  # [H, D]
+        head_norms = mx.sqrt(mx.sum(head_deltas * head_deltas, axis=-1))
+
+        # 2. Top Firing MLP Neurons inside the 8,960-D SwiGLU workspace
+        mid_norm = layer.post_attention_layernorm(run.x_mid[layer_idx][pos : pos + 1].astype(mx.float16))
+        gate = layer.mlp.gate_proj(mid_norm)[0]
+        up = layer.mlp.up_proj(mid_norm)[0]
+        acts = (nn.silu(gate) * up).astype(mx.float32)  # [8960]
+        if layer_idx in run.ablation.mute_mlp:
+            acts = mx.zeros_like(acts)
+
+        abs_acts = mx.abs(acts)
+        n_gt_05 = int(mx.sum(abs_acts > 0.5).item())
+        n_gt_10 = int(mx.sum(abs_acts > 1.0).item())
+        n_gt_20 = int(mx.sum(abs_acts > 2.0).item())
+        total_energy = float(mx.sum(acts * acts).item())
+
+        top_n_idx = mx.argpartition(abs_acts, kth=-top_neurons)[-top_neurons:]
+        top_n_abs = abs_acts[top_n_idx]
+        order = mx.argsort(-top_n_abs)
+        top_n_idx = top_n_idx[order]
+        top_n_vals = acts[top_n_idx]
+        top_energy = float(mx.sum(top_n_vals * top_n_vals).item())
+        mx.eval(top_n_idx, top_n_vals)
+
+        idx_list = [int(x) for x in top_n_idx.tolist()]
+        val_list = [float(x) for x in top_n_vals.tolist()]
+
+        # Build [top_neurons, 8960] scaled one-hot rows -> exact down_proj write per neuron (zero manual dequant!)
+        one_hot = mx.zeros((top_neurons, self.intermediate_size), dtype=mx.float16)
+        rows_ar = mx.arange(top_neurons, dtype=mx.int32)
+        one_hot = one_hot.at[rows_ar, mx.array(idx_list, dtype=mx.int32)].add(
+            mx.array(val_list, dtype=mx.float16)
+        )
+        neuron_deltas = layer.mlp.down_proj(one_hot).astype(mx.float32)  # [top_neurons, D]
+        neuron_norms = mx.sqrt(mx.sum(neuron_deltas * neuron_deltas, axis=-1))
+
+        # 3. Single batched Direct Logit Attribution for ALL [H heads + top_neurons] = 20 vectors!
+        combined = mx.concatenate([head_deltas, neuron_deltas], axis=0)  # [H + K, D]
+        ref_b = mx.broadcast_to(final_ref_1, combined.shape)
+        comb_dla = self._project_delta_dla(combined, ref_b)  # [H + K, V]
+
+        pos_i, pos_v = _topk_rows(comb_dla, 3, largest=True)
+        neg_i, neg_v = _topk_rows(comb_dla, 3, largest=False)
+        track_dlas = comb_dla[:, track_token_id]
+
+        # 4. Full T x T Attention Matrix (mean + per head)
+        w_all = run.attn_weights[layer_idx]  # [H, T, T]
+        w_mean_mat = mx.mean(w_all, axis=0)  # [T, T]
+
+        mx.eval(head_norms, neuron_norms, pos_i, pos_v, neg_i, neg_v, track_dlas, w_all, w_mean_mat)
+
+        pi_l, pv_l = pos_i.tolist(), pos_v.tolist()
+        ni_l, nv_l = neg_i.tolist(), neg_v.tolist()
+        td_l = track_dlas.tolist()
+        hn_l = head_norms.tolist()
+        nn_l = neuron_norms.tolist()
+        w_all_l = w_all.tolist()
+        w_mean_l = w_mean_mat.tolist()
+
+        def fmt_top(ids_r: list[int], vals_r: list[float]) -> list[dict[str, Any]]:
+            return [
+                {"id": int(t), "token": _pretty_token(self.tokenizer, int(t)), "delta_logit": round(float(v), 2)}
+                for t, v in zip(ids_r, vals_r)
+            ]
+
+        heads_out = []
+        for h in range(self.n_heads):
+            row_w = w_all_l[h][pos][: pos + 1]
+            best_t = max(range(len(row_w)), key=lambda j: row_w[j])
+            heads_out.append(
+                {
+                    "head": h,
+                    "muted": (layer_idx in run.ablation.mute_attn) or ((layer_idx, h) in run.ablation.mute_heads),
+                    "norm": round(float(hn_l[h]), 2),
+                    "track_dla": round(float(td_l[h]), 3),
+                    "top_attended": {
+                        "pos": best_t,
+                        "token": run.token_texts[best_t],
+                        "weight": round(float(row_w[best_t]), 3),
+                    },
+                    "pushed": fmt_top(pi_l[h], pv_l[h]),
+                    "suppressed": fmt_top(ni_l[h], nv_l[h]),
+                }
+            )
+
+        neurons_out = []
+        for k_i in range(top_neurons):
+            row_idx = self.n_heads + k_i
+            neurons_out.append(
+                {
+                    "neuron": idx_list[k_i],
+                    "activation": round(float(val_list[k_i]), 3),
+                    "norm": round(float(nn_l[k_i]), 2),
+                    "track_dla": round(float(td_l[row_idx]), 3),
+                    "pushed": fmt_top(pi_l[row_idx], pv_l[row_idx]),
+                    "suppressed": fmt_top(ni_l[row_idx], nv_l[row_idx]),
+                }
+            )
+
+        def round_mat(mat: list[list[float]]) -> list[list[float]]:
+            return [[round(v, 3) for v in row] for row in mat]
+
+        return {
+            "layer": layer_idx,
+            "pos": pos,
+            "tracked_id": track_token_id,
+            "heads": heads_out,
+            "mlp_sparsity": {
+                "total": self.intermediate_size,
+                "gt_05": n_gt_05,
+                "gt_10": n_gt_10,
+                "gt_20": n_gt_20,
+                "top8_energy_pct": round(100.0 * top_energy / max(total_energy, 1e-8), 1),
+                "muted": layer_idx in run.ablation.mute_mlp,
+            },
+            "neurons": neurons_out,
+            "matrix_mean": round_mat(w_mean_l),
+            "matrix_heads": [round_mat(m) for m in w_all_l],
+            "internals_ms": round((time.perf_counter() - t0) * 1000, 1),
         }

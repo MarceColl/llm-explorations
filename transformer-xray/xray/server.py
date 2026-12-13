@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from xray.engine import DEFAULT_MODEL_ID, QwenXRayEngine
+from xray.engine import DEFAULT_MODEL_ID, AblationSpec, QwenXRayEngine
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -20,7 +20,7 @@ def make_handler(engine: QwenXRayEngine) -> type[BaseHTTPRequestHandler]:
 
     class XRayHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
-            return  # Keep terminal clean
+            return
 
         def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -64,7 +64,8 @@ def make_handler(engine: QwenXRayEngine) -> type[BaseHTTPRequestHandler]:
                         prompt = str(body.get("prompt", ""))
                         pos = body.get("pos")
                         track_id = body.get("track_token_id")
-                        engine.trace_prompt(prompt)
+                        ab = AblationSpec.from_dict(body.get("ablation"))
+                        engine.trace_prompt(prompt, ablation=ab)
                         data = engine.inspect_position(
                             pos=int(pos) if pos is not None else None,
                             track_token_id=int(track_id) if track_id is not None else None,
@@ -75,6 +76,17 @@ def make_handler(engine: QwenXRayEngine) -> type[BaseHTTPRequestHandler]:
                         pos = body.get("pos")
                         track_id = body.get("track_token_id")
                         data = engine.inspect_position(
+                            pos=int(pos) if pos is not None else None,
+                            track_token_id=int(track_id) if track_id is not None else None,
+                        )
+                        self._send_json(data)
+                        return
+                    if self.path == "/api/layer_internals":
+                        layer_idx = int(body.get("layer", 0))
+                        pos = body.get("pos")
+                        track_id = body.get("track_token_id")
+                        data = engine.inspect_layer_internals(
+                            layer_idx,
                             pos=int(pos) if pos is not None else None,
                             track_token_id=int(track_id) if track_id is not None else None,
                         )
@@ -99,10 +111,9 @@ def main() -> None:
     engine = QwenXRayEngine(args.model)
     print(
         f"Loaded {engine.model_id} ({engine.n_layers} layers × {engine.d_model}d, "
-        f"{engine.n_heads} heads) in {engine.load_ms:.0f}ms",
+        f"{engine.n_heads} heads, {engine.intermediate_size} MLP neurons) in {engine.load_ms:.0f}ms",
         file=sys.stderr,
     )
-    # Warm up Metal shaders with a tiny prompt so the first click in browser is instant
     engine.trace_prompt("The capital of Spain is")
     url = f"http://{args.host}:{args.port}"
     print(f"Transformer X-Ray running at {url}  (Ctrl-C to stop)", file=sys.stderr)
