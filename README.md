@@ -105,3 +105,4 @@ uv run --extra all graft wiki --index-dir ./wiki_30k_index --rerank --compact
 - [graft/cli.py](graft/cli.py) — Unified `graft` CLI (`ask`, `extract`, `wiki`, `train`)
 - [graft/train.py](graft/train.py) & [graft/data.py](graft/data.py) — 6-dataset training mix & Colab trainer
 - [examples/conflict_demo/](examples/conflict_demo/) — Runnable 5-file cross-document contradiction demo
+- [examples/legal_case/](examples/legal_case/) — Realistic 8-document litigation case folder (MSA, SOW, Complaint, Answer, Emails, Deposition, Related Cases Memo, Damages) + [examples/legal_case_schema.json](examples/legal_case_schema.json)

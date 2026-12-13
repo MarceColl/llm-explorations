@@ -1,0 +1,14 @@
+{
+  "fields": [
+    {"name": "case_number", "query": "What is the case number for Vanguard v. Stratos?", "type": "str", "required": true},
+    {"name": "presiding_judge", "query": "Who is the presiding judge in Vanguard v. Stratos?", "type": "str", "required": true},
+    {"name": "governing_law", "query": "What state's governing law applies to the MSA and SOW?", "type": "str", "required": true},
+    {"name": "plaintiff_damages_usd", "query": "What total damages amount does Plaintiff Vanguard seek?", "type": "int", "required": true},
+    {"name": "counterclaim_usd", "query": "How much does Stratos demand in its counterclaim for unpaid invoices?", "type": "int"},
+    {"name": "monthly_uptime_sla", "query": "What is the guaranteed monthly uptime SLA percentage?", "type": "float"},
+    {"name": "outage_duration", "query": "How long did the February 18 2025 production outage last?", "type": "str"},
+    {"name": "harborline_settlement_usd", "query": "How much did Stratos pay to settle the prior Harborline Bio lawsuit?", "type": "int"},
+    {"name": "dr_drill_savings_usd", "query": "How much did Stratos save by cancelling the Q4 2024 disaster recovery drill?", "type": "int"},
+    {"name": "criminal_indictment", "query": "What criminal charges were filed against Stratos executives?", "type": "str", "default": null, "min_coverage": 0.65}
+  ]
+}
