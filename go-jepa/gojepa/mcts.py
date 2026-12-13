@@ -8,18 +8,18 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from gojepa.go_rules import BLACK, N_ACTIONS, N_CELLS, PASS_ACTION, GoState, legal_actions
-from gojepa.model import ACTION_LUT, GoJEPAEngine
+from gojepa.go_rules import BLACK, GoState, legal_actions, score_scale
+from gojepa.model import GoJEPAEngine, get_action_lut
 
 
 @dataclass
 class LatentNode:
     """A single node inside the Latent MCTS tree — holds ONLY a latent tensor `s`, NEVER a Go board!"""
-    latent: mx.array                 # [1, 5, 5, C]
+    latent: mx.array                 # [1, H, W, C]
     to_play: int                     # +1 Black, -1 White
     prior: float = 1.0
     visits: int = 0
-    value_sum: float = 0.0           # Sum of utility values from THIS node's `to_play` perspective
+    value_sum: float = 0.0
     children: dict[int, LatentNode] = field(default_factory=dict)
 
     @property
@@ -37,17 +37,17 @@ def _sigmoid_np(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(x, -20.0, 20.0)))
 
 
-def masked_latent_priors(pl_np: np.ndarray, leg_logits_np: np.ndarray, top_k: int = 8) -> dict[int, float]:
+def masked_latent_priors(pl_np: np.ndarray, leg_logits_np: np.ndarray, top_k: int = 10) -> dict[int, float]:
     """Use JEPA's own learned legality head (ZERO Go rules!) to mask illegal/occupied cells at depth >= 2."""
-    leg_p = _sigmoid_np(leg_logits_np)  # [25]
+    n_cells = len(leg_logits_np)
+    pass_act = n_cells
+    leg_p = _sigmoid_np(leg_logits_np)
     masked = pl_np.copy()
-    for a in range(N_CELLS):
-        if leg_p[a] < 0.25:
-            masked[a] = -1e9
+    masked[:n_cells] = np.where(leg_p >= 0.25, masked[:n_cells], -1e9)
     top_idx = np.argsort(-masked)[:top_k]
     valid = [int(a) for a in top_idx if masked[a] > -1e8]
     if not valid:
-        valid = [PASS_ACTION]
+        valid = [pass_act]
     sub_p = _softmax_np(masked[valid])
     return {a: float(p) for a, p in zip(valid, sub_p)}
 
@@ -60,16 +60,17 @@ def run_latent_mcts(
     c_puct: float = 1.4,
     temperature: float = 0.0,
 ) -> dict[str, Any]:
-    """
-    Pure Latent-Space MCTS harness driving GoJEPA:
-      1. Encode the real board ONCE at root -> s_0 in R^{5x5x24}
-      2. Inside the search loop: ZERO Go rules called!
-         Every child comes from `Predictor(s_parent, move, color)` and is evaluated by
-         `(Policy, WinVal, ScoreMargin, Ownership, Legality) = Heads(s_child)`.
-    """
+    """Pure Latent-Space MCTS harness driving GoJEPA for any board size (5x5 or 9x9)."""
     t0 = time.perf_counter()
     model = engine.model
     assert engine.probe is not None
+
+    sz = state.board_size
+    n_actions = state.n_actions
+    pass_act = state.pass_action
+    action_lut = get_action_lut(sz)
+    top_k = 8 if sz <= 5 else 10
+    min_pass_move = 8 if sz <= 5 else 24
 
     # 1. Encode real board ONCE -> s_0
     s0 = model.encoder(mx.array(state.to_planes()[None, ...]))
@@ -78,11 +79,11 @@ def run_latent_mcts(
 
     root = LatentNode(latent=s0, to_play=state.to_play)
     root_legals = set(legal_actions(state))
-    if state.move_count < 8 and len(root_legals) > 1:
-        root_legals.discard(PASS_ACTION)
+    if state.move_count < min_pass_move and len(root_legals) > 1:
+        root_legals.discard(pass_act)
 
     p0_raw = np.array(p_logits0[0].tolist(), dtype=np.float32)
-    mask0 = np.full((N_ACTIONS,), -1e9, dtype=np.float32)
+    mask0 = np.full((n_actions,), -1e9, dtype=np.float32)
     for a in root_legals:
         mask0[a] = p0_raw[a]
     priors0 = _softmax_np(mask0)
@@ -122,7 +123,7 @@ def run_latent_mcts(
                 continue
 
             color_idx = 0 if node.to_play == BLACK else 1
-            s_next = model.predictor(node.latent, ACTION_LUT[color_idx, best_a])
+            s_next = model.predictor(node.latent, action_lut[color_idx, best_a])
             pl_next, vb_next, scb_next, _, leg_next = model.heads(s_next)
             mx.eval(s_next, pl_next, vb_next, scb_next, leg_next)
 
@@ -132,9 +133,8 @@ def run_latent_mcts(
 
             pl_np = np.array(pl_next[0].tolist(), dtype=np.float32)
             leg_np = np.array(leg_next[0].tolist(), dtype=np.float32)
-            child_priors[id(child)] = masked_latent_priors(pl_np, leg_np, top_k=8)
+            child_priors[id(child)] = masked_latent_priors(pl_np, leg_np, top_k=top_k)
 
-            # Combined winrate + score-margin utility (KataGo style) from child's perspective
             util_black = 0.65 * float(vb_next[0].item()) + 0.35 * float(scb_next[0].item())
             leaf_val = util_black * (1.0 if child.to_play == BLACK else -1.0)
             break
@@ -145,14 +145,14 @@ def run_latent_mcts(
             nd.value_sum += v
             v = -v
 
-    visit_counts = np.zeros((N_ACTIONS,), dtype=np.int32)
+    visit_counts = np.zeros((n_actions,), dtype=np.int32)
     for a, ch in root.children.items():
         visit_counts[a] = ch.visits
 
     if temperature > 1e-3 and np.sum(visit_counts) > 0:
         probs = visit_counts.astype(np.float64) ** (1.0 / temperature)
         probs /= np.sum(probs)
-        chosen = int(np.random.choice(N_ACTIONS, p=probs))
+        chosen = int(np.random.choice(n_actions, p=probs))
     else:
         chosen = int(np.argmax(visit_counts))
 
@@ -190,7 +190,7 @@ def run_latent_mcts(
 
     root_val_black = float(v_black0[0].item())
     root_sc_tanh = float(np.clip(sc_black0[0].item(), -0.96, 0.96))
-    root_score_est = float(10.0 * np.arctanh(root_sc_tanh))
+    root_score_est = float(score_scale(sz) * np.arctanh(root_sc_tanh))
     s0_np = np.array(s0[0].tolist(), dtype=np.float32)
     own_list = [round(float(x), 3) for x in own0[0].tolist()]
 

@@ -11,48 +11,29 @@ from typing import Any
 
 from gojepa.go_rules import (
     BLACK,
-    BOARD_SIZE,
-    KOMI,
-    N_CELLS,
-    PASS_ACTION,
     GoState,
     apply_move,
+    default_komi,
     legal_actions,
     score_chinese,
 )
 from gojepa.mcts import run_latent_mcts
-from gojepa.model import LATENT_C, GoJEPAEngine
+from gojepa.model import GoJEPAEngine
+from gojepa.train import default_checkpoint_for_size
 
 STATIC_DIR = Path(__file__).parent / "static"
-DEFAULT_CHECKPOINT = Path.home() / ".cache" / "go-jepa" / "go_jepa_v2_selfplay.safetensors"
 
 
-def _info_payload(engine: GoJEPAEngine) -> dict[str, Any]:
-    assert engine.probe is not None
-    return {
-        "board_size": BOARD_SIZE,
-        "komi": KOMI,
-        "param_count": engine.param_count,
-        "latent_shape": [BOARD_SIZE, BOARD_SIZE, LATENT_C],
-        "generation": engine.generation,
-        "train_ms": round(engine.train_ms, 1),
-        "n_windows": engine.n_windows,
-        "probe_val_acc": engine.probe.val_acc,
-        "probe_imagined_acc": engine.probe.imagined_acc,
-        "train_history": engine.train_history,
-        "selfplay_history": engine.selfplay_history,
-        "initial_state": _state_to_dict(GoState.empty()),
-    }
-
-
-def _state_from_dict(d: dict[str, Any] | None) -> GoState:
+def _state_from_dict(d: dict[str, Any] | None, board_size: int) -> GoState:
     if not d:
-        return GoState.empty()
-    board = tuple(int(v) for v in d.get("board", [0] * N_CELLS))
-    if len(board) != N_CELLS:
-        raise ValueError(f"Expected board length {N_CELLS}, got {len(board)}")
+        return GoState.empty(board_size)
+    n_cells = board_size * board_size
+    board = tuple(int(v) for v in d.get("board", [0] * n_cells))
+    if len(board) != n_cells:
+        raise ValueError(f"Expected board length {n_cells}, got {len(board)}")
     return GoState(
         board=board,
+        board_size=board_size,
         to_play=int(d.get("to_play", BLACK)),
         passes=int(d.get("passes", 0)),
         ko_point=int(d.get("ko_point", -1)),
@@ -65,6 +46,7 @@ def _state_from_dict(d: dict[str, Any] | None) -> GoState:
 def _state_to_dict(st: GoState) -> dict[str, Any]:
     bs, ws, diff = score_chinese(st)
     return {
+        "board_size": st.board_size,
         "board": list(st.board),
         "to_play": st.to_play,
         "passes": st.passes,
@@ -75,6 +57,25 @@ def _state_to_dict(st: GoState) -> dict[str, Any]:
         "legal_actions": legal_actions(st),
         "game_over": st.is_over(),
         "score": {"black": bs, "white": ws, "diff": diff},
+    }
+
+
+def _info_payload(engine: GoJEPAEngine) -> dict[str, Any]:
+    assert engine.probe is not None
+    sz = engine.board_size
+    return {
+        "board_size": sz,
+        "komi": default_komi(sz),
+        "param_count": engine.param_count,
+        "latent_shape": [sz, sz, engine.model.latent_c],
+        "generation": engine.generation,
+        "train_ms": round(engine.train_ms, 1),
+        "n_windows": engine.n_windows,
+        "probe_val_acc": engine.probe.val_acc,
+        "probe_imagined_acc": engine.probe.imagined_acc,
+        "train_history": engine.train_history,
+        "selfplay_history": engine.selfplay_history,
+        "initial_state": _state_to_dict(GoState.empty(sz)),
     }
 
 
@@ -107,7 +108,10 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
                 return
 
             if self.path == "/api/info":
-                self._send_json(_info_payload(engine))
+                with lock:
+                    engine.maybe_reload_checkpoint()
+                    payload = _info_payload(engine)
+                self._send_json(payload)
                 return
 
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
@@ -115,13 +119,15 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
         def do_POST(self) -> None:
             try:
                 body = self._read_json()
-                st = _state_from_dict(body.get("state"))
+                sz = engine.board_size
+                pass_act = sz * sz
+                st = _state_from_dict(body.get("state"), sz)
 
                 if self.path == "/api/move":
                     if st.is_over():
                         self._send_json({"ok": False, "error": "Game is already over", "state": _state_to_dict(st)})
                         return
-                    action = int(body.get("action", PASS_ACTION))
+                    action = int(body.get("action", pass_act))
                     res = apply_move(st, action)
                     if res is None:
                         self._send_json({"ok": False, "error": "Illegal move (occupied, suicide, or ko)", "state": _state_to_dict(st)})
@@ -140,6 +146,7 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
                         return
 
                     with lock:
+                        engine.maybe_reload_checkpoint()
                         mcts_out = run_latent_mcts(engine, st, n_sims=n_sims, temperature=temperature)
 
                     if not do_apply:
@@ -149,7 +156,7 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
                     chosen = int(mcts_out["action"])
                     res = apply_move(st, chosen)
                     if res is None:
-                        chosen = PASS_ACTION
+                        chosen = pass_act
                         res = apply_move(st, chosen)
                         assert res is not None
                     nxt, captured = res
@@ -165,16 +172,19 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
                     return
 
                 if self.path == "/api/selfplay":
-                    n_games = max(32, min(320, int(body.get("n_games", 160))))
+                    default_g = 256 if sz <= 5 else 192
+                    n_games = max(32, min(320, int(body.get("n_games", default_g))))
                     n_sims = max(32, min(128, int(body.get("n_sims", 64))))
-                    steps = max(150, min(1000, int(body.get("steps", 450))))
+                    steps = max(150, min(1000, int(body.get("steps", 500))))
                     with lock:
+                        engine.maybe_reload_checkpoint()
                         record = engine.run_selfplay_generation(
                             n_games=n_games,
                             n_sims=n_sims,
                             steps=steps,
                         )
-                    self._send_json({"ok": True, "record": record, "info": _info_payload(engine)})
+                        info = _info_payload(engine)
+                    self._send_json({"ok": True, "record": record, "info": info})
                     return
 
                 self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
@@ -185,32 +195,33 @@ def make_handler(engine: GoJEPAEngine, lock: threading.Lock) -> type[BaseHTTPReq
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Go-JEPA: 5x5 Go Spatial JEPA World Model + Latent MCTS")
+    parser = argparse.ArgumentParser(description="Go-JEPA: Spatial JEPA World Model + Latent MCTS")
+    parser.add_argument("--board-size", type=int, default=9, choices=[5, 7, 9])
     parser.add_argument("--port", type=int, default=8767)
     parser.add_argument("--no-browser", action="store_true")
-    parser.add_argument("--games", type=int, default=1200)
+    parser.add_argument("--games", type=int, default=600)
     parser.add_argument("--steps", type=int, default=1500)
     parser.add_argument("--selfplay-gens", type=int, default=0)
-    parser.add_argument("--checkpoint", type=str, default=str(DEFAULT_CHECKPOINT))
+    parser.add_argument("--checkpoint", type=str, default=None)
     parser.add_argument("--retrain", action="store_true", help="Ignore cached checkpoint and retrain from Gen 0")
     args = parser.parse_args()
 
-    ckpt = Path(args.checkpoint) if args.checkpoint else None
-    if args.retrain and ckpt and ckpt.exists():
-        ckpt.unlink()
-        meta = ckpt.with_suffix(".json")
-        if meta.exists():
-            meta.unlink()
-        g0 = ckpt.with_name(ckpt.stem + "_gen0.safetensors")
-        if g0.exists():
-            g0.unlink()
+    ckpt = Path(args.checkpoint) if args.checkpoint else default_checkpoint_for_size(args.board_size)
+    if args.retrain and ckpt.exists():
+        for p in (ckpt, ckpt.with_suffix(".json"), ckpt.with_name(ckpt.stem + "_gen0.safetensors")):
+            if p.exists():
+                p.unlink()
 
-    if ckpt and ckpt.exists():
-        print(f"Loading Go-JEPA checkpoint from {ckpt}...")
+    if ckpt.exists():
+        print(f"Loading {args.board_size}x{args.board_size} Go-JEPA checkpoint from {ckpt}...", flush=True)
     else:
-        print(f"Training Go-JEPA on {args.games} tactical 5x5 Go games ({args.steps} steps on MLX)...")
+        print(
+            f"Training {args.board_size}x{args.board_size} Go-JEPA on {args.games} tactical games ({args.steps} steps)...",
+            flush=True,
+        )
 
     engine = GoJEPAEngine(
+        board_size=args.board_size,
         n_games=args.games,
         steps=args.steps,
         checkpoint_path=ckpt,
@@ -218,14 +229,15 @@ def main() -> None:
     )
     assert engine.probe is not None
     print(
-        f"Ready (Gen {engine.generation}) | {engine.param_count:,} params | "
-        f"probe s0={engine.probe.val_acc:.3f}, 1-step imagined={engine.probe.imagined_acc:.3f}"
+        f"Ready ({args.board_size}x{args.board_size}, Gen {engine.generation}) | {engine.param_count:,} params | "
+        f"probe s0={engine.probe.val_acc:.3f}, 1-step imagined={engine.probe.imagined_acc:.3f}",
+        flush=True,
     )
 
     lock = threading.Lock()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, lock))
     url = f"http://127.0.0.1:{args.port}"
-    print(f"Go-JEPA listening at {url}")
+    print(f"Go-JEPA listening at {url}", flush=True)
     if not args.no_browser:
         webbrowser.open(url)
     try:

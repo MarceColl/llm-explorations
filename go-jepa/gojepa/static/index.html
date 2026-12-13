@@ -16,9 +16,6 @@
     --emerald: #34d399;
     --amber: #fbbf24;
     --rose: #fb7185;
-    --board-bg: #c89b5d;
-    --board-bg-2: #b88749;
-    --board-line: #3b2912;
   }
   * { box-sizing: border-box; }
   body {
@@ -29,7 +26,7 @@
     line-height: 1.4;
   }
   .wrap {
-    max-width: 1240px;
+    max-width: 1280px;
     margin: 0 auto;
     padding: 18px 20px 32px;
   }
@@ -72,11 +69,11 @@
 
   .grid {
     display: grid;
-    grid-template-columns: 440px 1fr;
+    grid-template-columns: 470px 1fr;
     gap: 20px;
     align-items: start;
   }
-  @media (max-width: 960px) {
+  @media (max-width: 1020px) {
     .grid { grid-template-columns: 1fr; }
   }
 
@@ -95,6 +92,7 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 8px;
   }
 
   .status-bar {
@@ -131,8 +129,8 @@
     margin: 8px 0 14px;
   }
   svg#board {
-    width: 380px;
-    height: 380px;
+    width: 420px;
+    height: 420px;
     border-radius: 10px;
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255,255,255,0.12);
     user-select: none;
@@ -145,7 +143,7 @@
   .controls {
     display: flex;
     flex-wrap: wrap;
-    gap: 8px;
+    gap: 7px;
     margin-bottom: 10px;
   }
   button {
@@ -153,7 +151,7 @@
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 7px;
-    padding: 7px 11px;
+    padding: 7px 10px;
     font-size: 12.5px;
     font-weight: 550;
     cursor: pointer;
@@ -202,9 +200,7 @@
   .metric .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
   .metric .v { font-size: 15px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
 
-  .eval-bar-wrap {
-    margin-bottom: 14px;
-  }
+  .eval-bar-wrap { margin-bottom: 14px; }
   .eval-labels {
     display: flex;
     justify-content: space-between;
@@ -242,7 +238,7 @@
     text-transform: uppercase;
   }
   .cand-table td {
-    padding: 7px 8px;
+    padding: 6px 8px;
     border-bottom: 1px solid rgba(38,47,64,0.6);
   }
   .cand-row { cursor: pointer; transition: background 0.1s; }
@@ -274,12 +270,10 @@
     border: 1px solid var(--border);
     border-radius: 9px;
     padding: 8px;
-    width: 124px;
+    width: 132px;
     text-align: center;
   }
-  .pv-step.root-step {
-    border-color: rgba(56, 189, 248, 0.45);
-  }
+  .pv-step.root-step { border-color: rgba(56, 189, 248, 0.45); }
   .pv-step .pv-head {
     font-size: 11.5px;
     font-weight: 600;
@@ -299,6 +293,10 @@
     color: var(--muted);
     font-size: 16px;
     font-weight: 600;
+  }
+  .sp-table-wrap {
+    max-height: 240px;
+    overflow-y: auto;
   }
 
   .notice {
@@ -327,8 +325,8 @@
 <div class="wrap">
   <header>
     <div class="title-block">
-      <h1>Go-JEPA — Spatial World Model + Latent MCTS</h1>
-      <p>5×5 Go played by a pure latent tree search: encodes the real board once, then rolls out <code>Predictor(s, move)</code> with zero Go rules inside MCTS.</p>
+      <h1 id="main-title">Go-JEPA — Spatial World Model + Latent MCTS</h1>
+      <p>Pure latent-space tree search: encodes the real board once, then rolls out <code>GoPredictor(s, move, color)</code> with zero Go rules inside MCTS.</p>
     </div>
     <div class="pills" id="model-pills">
       <span class="pill">Loading model info…</span>
@@ -336,17 +334,17 @@
   </header>
 
   <div class="grid">
-    <!-- LEFT: Playable 5x5 Go Board -->
+    <!-- LEFT: Playable Go Board -->
     <div class="card">
       <h2>
-        <span>5×5 Go Board (Komi 2.5)</span>
+        <span id="board-header">Go Board</span>
         <span id="move-counter">Move 0</span>
       </h2>
 
       <div class="status-bar">
         <div class="turn-badge" id="turn-badge">
           <span class="stone-dot black"></span>
-          <span>Black to play (You)</span>
+          <span>Black to play</span>
         </div>
         <span id="search-badge" style="font-size:12px;color:var(--muted);">Idle</span>
       </div>
@@ -354,7 +352,7 @@
       <div class="err-toast" id="err-toast"></div>
 
       <div class="board-wrap">
-        <svg id="board" viewBox="0 0 380 380"></svg>
+        <svg id="board" viewBox="0 0 420 420"></svg>
       </div>
 
       <div class="controls">
@@ -373,13 +371,13 @@
         <button class="ov-btn" data-ov="ownership">Ownership</button>
         <button class="ov-btn" data-ov="off">Off</button>
         <span style="font-size:12px;color:var(--muted);align-self:center;margin-left:auto;">Presets:</span>
-        <button id="btn-puzzle-cap">2-Stone Capture</button>
+        <button id="btn-puzzle-cap">Capture</button>
         <button id="btn-puzzle-fight">Center Fight</button>
       </div>
 
       <div class="slider-row">
         <span>Latent MCTS Sims: <strong id="sims-label" style="color:var(--text);">120</strong></span>
-        <input type="range" id="sims-slider" min="40" max="260" step="20" value="120" />
+        <input type="range" id="sims-slider" min="40" max="280" step="20" value="120" />
         <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
           <input type="checkbox" id="chk-vs-jepa" checked />
           <span>Auto-reply as White</span>
@@ -392,8 +390,8 @@
           <div class="v" id="score-b">0.0</div>
         </div>
         <div class="metric">
-          <div class="k">White Area (+2.5)</div>
-          <div class="v" id="score-w">2.5</div>
+          <div class="k" id="white-area-label">White Area</div>
+          <div class="v" id="score-w">6.5</div>
         </div>
         <div class="metric">
           <div class="k">Captures (B / W)</div>
@@ -404,89 +402,85 @@
 
     <!-- RIGHT COLUMN -->
     <div style="display:flex;flex-direction:column;gap:16px;">
-    <!-- Latent MCTS Thought Viewer -->
-    <div class="card">
-      <h2>
-        <span>Latent MCTS Thought Viewer (Zero Go Rules Inside Tree)</span>
-        <span id="mcts-timing">—</span>
-      </h2>
+      <!-- Latent MCTS Thought Viewer -->
+      <div class="card">
+        <h2>
+          <span>Latent MCTS Thought Viewer (Zero Go Rules Inside Tree)</span>
+          <span id="mcts-timing">—</span>
+        </h2>
 
-      <div class="eval-bar-wrap">
-        <div class="eval-labels">
-          <span>Black Win Est: <strong id="win-b-pct">50.0%</strong></span>
-          <span id="score-est-label" style="color:var(--accent);font-weight:600;">Score Est: —</span>
-          <span>White Win Est: <strong id="win-w-pct">50.0%</strong></span>
+        <div class="eval-bar-wrap">
+          <div class="eval-labels">
+            <span>Black Win Est: <strong id="win-b-pct">50.0%</strong></span>
+            <span id="score-est-label" style="color:var(--accent);font-weight:600;">Score Est: —</span>
+            <span>White Win Est: <strong id="win-w-pct">50.0%</strong></span>
+          </div>
+          <div class="eval-bar">
+            <div class="eval-fill" id="eval-fill" style="width: 50%;"></div>
+          </div>
         </div>
-        <div class="eval-bar">
-          <div class="eval-fill" id="eval-fill" style="width: 50%;"></div>
+
+        <table class="cand-table">
+          <thead>
+            <tr>
+              <th>Candidate</th>
+              <th>Latent Visits</th>
+              <th>Policy Prior</th>
+              <th>Win Prob (Mover)</th>
+            </tr>
+          </thead>
+          <tbody id="cand-tbody">
+            <tr><td colspan="4" style="color:var(--muted);padding:14px 8px;">Make a move or click <strong>Analyze (Peek)</strong> to run Latent MCTS.</td></tr>
+          </tbody>
+        </table>
+
+        <div class="pv-section-title" id="pv-title">
+          Principal Variation — boards decoded from <code id="latent-code-label">s_0 → s_1 → s_2 → s_3 → s_4</code> via frozen read-only 3×3 linear probe:
+        </div>
+        <div class="pv-strip" id="pv-strip"></div>
+
+        <div class="notice">
+          <strong>How this works:</strong> At the root, <code>GoEncoder(board)</code> maps the board to a spatial latent tensor.
+          Inside MCTS, Go rules are never called — each branch expands via <code>GoPredictor(s_t, move, color)</code> and evaluates via <code>GoValuePolicyHead</code> (policy, winrate, score margin, territory ownership, and learned legality mask).
+          The mini-boards above are decoded after the fact by a frozen 3×3 linear probe (zero gradient into JEPA).
         </div>
       </div>
 
-      <table class="cand-table">
-        <thead>
-          <tr>
-            <th>Candidate</th>
-            <th>Latent Visits</th>
-            <th>Policy Prior</th>
-            <th>Win Prob (Mover)</th>
-          </tr>
-        </thead>
-        <tbody id="cand-tbody">
-          <tr><td colspan="4" style="color:var(--muted);padding:14px 8px;">Make a move or click <strong>Analyze (Peek)</strong> to run Latent MCTS.</td></tr>
-        </tbody>
-      </table>
-
-      <div class="pv-section-title" id="pv-title">
-        Principal Variation — boards decoded from <code>s_0 → s_1 → s_2 → s_3 → s_4 ∈ ℝ^{5×5×24}</code> via frozen read-only 3×3 linear probe:
+      <!-- Self-Play Evolution (MuZero Loop) -->
+      <div class="card">
+        <h2>
+          <span>MuZero-Style Latent Self-Play Evolution (Auto-Reloads Live)</span>
+          <button id="btn-selfplay" class="primary" style="text-transform:none;letter-spacing:0;">+ Run Self-Play Gen</button>
+        </h2>
+        <div id="sp-status" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          Batched 64-game Latent MCTS self-play → 8× dihedral symmetry → soft MCTS policy distillation + ownership/score/legality + 4-step latent MSE.
+        </div>
+        <div class="sp-table-wrap">
+          <table class="cand-table" style="margin-bottom:0;">
+            <thead>
+              <tr>
+                <th>Gen</th>
+                <th>Self-Play</th>
+                <th>Dyn / Val / Own</th>
+                <th>Probe (s₀ / ŝ₁)</th>
+                <th>vs Gen 0 Arena</th>
+              </tr>
+            </thead>
+            <tbody id="sp-tbody">
+              <tr><td colspan="5" style="color:var(--muted);padding:10px 8px;">Waiting for self-play generations…</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
-      <div class="pv-strip" id="pv-strip"></div>
-
-      <div class="notice">
-        <strong>How this works:</strong> At the root, <code>GoEncoder(board)</code> produces a spatial latent tensor <code>s_0 ∈ ℝ^{5×5×24}</code>.
-        Inside MCTS, the rules engine is never called — each branch expands via <code>s_{t+1} = GoPredictor(s_t, move, color)</code> and evaluates via <code>GoValuePolicyHead(s_{t+1})</code> (policy, winrate, score margin, territory ownership, and learned legality mask).
-        The mini-boards above are decoded after the fact by a frozen 3×3 linear probe (zero training gradient into JEPA).
-      </div>
-    </div>
-
-    <!-- Self-Play Evolution (MuZero Loop) -->
-    <div class="card">
-      <h2>
-        <span>MuZero-Style Latent Self-Play Loop</span>
-        <button id="btn-selfplay" class="primary" style="text-transform:none;letter-spacing:0;">+ Run Self-Play Gen (256 games)</button>
-      </h2>
-      <div id="sp-status" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-        Batched 32-game Latent MCTS self-play → 8× dihedral symmetry → soft MCTS policy distillation + 4-step latent MSE.
-      </div>
-      <table class="cand-table" style="margin-bottom:0;">
-        <thead>
-          <tr>
-            <th>Gen</th>
-            <th>Self-Play</th>
-            <th>Dyn / Val Loss</th>
-            <th>Probe (s₀ / ŝ₁)</th>
-            <th>vs Gen 0 Arena</th>
-          </tr>
-        </thead>
-        <tbody id="sp-tbody">
-          <tr><td colspan="5" style="color:var(--muted);padding:10px 8px;">No self-play generations yet. Click <strong>+ Run Self-Play Gen</strong> to evolve beyond Gen 0.</td></tr>
-        </tbody>
-      </table>
-    </div>
     </div>
   </div>
 </div>
 
 <script>
-const COLS = ['A', 'B', 'C', 'D', 'E'];
-const ROWS = ['5', '4', '3', '2', '1'];
+const GO_COLS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K']; // Standard Go omits 'I'
 
-function actionLabel(a) {
-  if (a === 25) return 'PASS';
-  const r = Math.floor(a / 5);
-  const c = a % 5;
-  return COLS[c] + ROWS[r];
-}
-
+let boardSize = 9;
+let komi = 6.5;
 let state = null;
 let historyStack = [];
 let lastMove = null;
@@ -496,13 +490,29 @@ let overlayMode = 'visits';
 let busy = false;
 let autoPlayTimer = null;
 
+function nCells() { return boardSize * boardSize; }
+function passAction() { return boardSize * boardSize; }
+
+function actionLabel(a) {
+  if (a === passAction()) return 'PASS';
+  const r = Math.floor(a / boardSize);
+  const c = a % boardSize;
+  return GO_COLS[c] + String(boardSize - r);
+}
+
+function starPoints(sz) {
+  if (sz === 5) return [[1,1],[1,3],[2,2],[3,1],[3,3]];
+  if (sz === 7) return [[2,2],[2,4],[3,3],[4,2],[4,4]];
+  return [[2,2],[2,6],[4,4],[6,2],[6,6]]; // Standard 9x9 hoshi (3-3, 7-3, tengen, 3-7, 7-7)
+}
+
 function setError(msg) {
   document.getElementById('err-toast').textContent = msg || '';
 }
 
 function setBusy(v, label) {
   busy = v;
-  document.getElementById('search-badge').textContent = v ? (label || 'Thinking in ℝ^{5×5×16}…') : 'Ready';
+  document.getElementById('search-badge').textContent = v ? (label || 'Thinking in latent space…') : 'Ready';
   for (const id of ['btn-pass', 'btn-ai-step', 'btn-analyze', 'btn-undo', 'btn-reset', 'btn-puzzle-cap', 'btn-puzzle-fight']) {
     document.getElementById(id).disabled = v;
   }
@@ -519,8 +529,12 @@ async function api(path, payload) {
 function renderBoard() {
   if (!state) return;
   const svg = document.getElementById('board');
-  const pad = 50;
-  const step = 70; // 50 + 4*70 = 330, margin 50 on both sides => 380
+  const sz = boardSize;
+  const W = 420;
+  const pad = sz <= 5 ? 52 : 36;
+  const step = (W - 2 * pad) / (sz - 1);
+  const stoneR = step * 0.44;
+  const hitHalf = step * 0.48;
 
   const parts = [];
   parts.push(`
@@ -540,77 +554,73 @@ function renderBoard() {
         <stop offset="100%" stop-color="#94a3b8"/>
       </radialGradient>
       <filter id="drop" x="-20%" y="-20%" width="140%" height="140%">
-        <feDropShadow dx="1.5" dy="2.5" stdDeviation="2.2" flood-color="#000" flood-opacity="0.45"/>
+        <feDropShadow dx="1.2" dy="2.0" stdDeviation="1.8" flood-color="#000" flood-opacity="0.45"/>
       </filter>
     </defs>
-    <rect x="0" y="0" width="380" height="380" rx="10" fill="url(#wood)"/>
+    <rect x="0" y="0" width="${W}" height="${W}" rx="10" fill="url(#wood)"/>
   `);
 
-  // Grid lines & labels
-  for (let i = 0; i < 5; i++) {
+  const fontSz = sz <= 5 ? 13 : 11;
+  for (let i = 0; i < sz; i++) {
     const pos = pad + i * step;
-    parts.push(`<line x1="${pad}" y1="${pos}" x2="${pad + 4 * step}" y2="${pos}" stroke="#3b2912" stroke-width="1.6"/>`);
-    parts.push(`<line x1="${pos}" y1="${pad}" x2="${pos}" y2="${pad + 4 * step}" stroke="#3b2912" stroke-width="1.6"/>`);
-    parts.push(`<text x="${pos}" y="26" text-anchor="middle" font-size="13" font-weight="600" fill="#3b2912">${COLS[i]}</text>`);
-    parts.push(`<text x="20" y="${pos + 5}" text-anchor="middle" font-size="13" font-weight="600" fill="#3b2912">${ROWS[i]}</text>`);
+    parts.push(`<line x1="${pad}" y1="${pos}" x2="${W - pad}" y2="${pos}" stroke="#3b2912" stroke-width="1.3"/>`);
+    parts.push(`<line x1="${pos}" y1="${pad}" x2="${pos}" y2="${W - pad}" stroke="#3b2912" stroke-width="1.3"/>`);
+    parts.push(`<text x="${pos}" y="${pad - 15}" text-anchor="middle" font-size="${fontSz}" font-weight="600" fill="#3b2912">${GO_COLS[i]}</text>`);
+    parts.push(`<text x="${pad - 18}" y="${pos + 4}" text-anchor="middle" font-size="${fontSz}" font-weight="600" fill="#3b2912">${sz - i}</text>`);
   }
 
-  // Star points (center + 4 corners of inner 3x3)
-  for (const [r, c] of [[1,1],[1,3],[2,2],[3,1],[3,3]]) {
-    parts.push(`<circle cx="${pad + c * step}" cy="${pad + r * step}" r="3.6" fill="#3b2912"/>`);
+  for (const [r, c] of starPoints(sz)) {
+    parts.push(`<circle cx="${pad + c * step}" cy="${pad + r * step}" r="3.4" fill="#3b2912"/>`);
   }
 
   const legalSet = new Set(state.legal_actions || []);
   const mctsMatchesBoard = lastMcts && lastMcts.search_move_count === state.move_count;
-  const maxVisits = mctsMatchesBoard ? Math.max(1, ...lastMcts.visits.slice(0, 25)) : 1;
-  const maxPrior = mctsMatchesBoard ? Math.max(0.01, ...lastMcts.priors.slice(0, 25)) : 1;
+  const nc = nCells();
+  const maxVisits = mctsMatchesBoard ? Math.max(1, ...lastMcts.visits.slice(0, nc)) : 1;
+  const maxPrior = mctsMatchesBoard ? Math.max(0.01, ...lastMcts.priors.slice(0, nc)) : 1;
 
-  for (let r = 0; r < 5; r++) {
-    for (let c = 0; c < 5; c++) {
-      const idx = r * 5 + c;
+  for (let r = 0; r < sz; r++) {
+    for (let c = 0; c < sz; c++) {
+      const idx = r * sz + c;
       const cx = pad + c * step;
       const cy = pad + r * step;
       const v = state.board[idx];
 
-      // Overlay heat on empty cells ONLY when lastMcts matches the current board
       if (v === 0 && mctsMatchesBoard && (overlayMode === 'visits' || overlayMode === 'priors')) {
         const val = overlayMode === 'visits' ? lastMcts.visits[idx] : lastMcts.priors[idx];
         const norm = overlayMode === 'visits' ? val / maxVisits : val / maxPrior;
-        if (val > 0 && norm > 0.04) {
-          const rad = 11 + norm * 14;
-          const fill = overlayMode === 'visits' ? `rgba(56, 189, 248, ${0.18 + 0.55 * norm})` : `rgba(52, 211, 153, ${0.16 + 0.52 * norm})`;
-          const txt = overlayMode === 'visits' ? `${val}` : `${Math.round(val * 100)}%`;
+        if (val > 0 && norm > 0.05) {
+          const rad = (stoneR * 0.45) + norm * (stoneR * 0.52);
+          const fill = overlayMode === 'visits' ? `rgba(56, 189, 248, ${0.22 + 0.58 * norm})` : `rgba(52, 211, 153, ${0.20 + 0.55 * norm})`;
+          const txt = overlayMode === 'visits' ? `${val}` : `${Math.round(val * 100)}`;
           parts.push(`<circle cx="${cx}" cy="${cy}" r="${rad.toFixed(1)}" fill="${fill}" stroke="rgba(12,14,19,0.55)" stroke-width="1"/>`);
-          parts.push(`<text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="11" font-weight="700" fill="#0c0e13">${txt}</text>`);
+          parts.push(`<text x="${cx}" y="${cy + 3.5}" text-anchor="middle" font-size="${sz <= 5 ? 11 : 9.5}" font-weight="700" fill="#0c0e13">${txt}</text>`);
         }
       }
 
-      // Stones
       if (v === 1 || v === -1) {
-        parts.push(`<circle cx="${cx}" cy="${cy}" r="27" fill="url(#${v === 1 ? 'bStone' : 'wStone'})" filter="url(#drop)"/>`);
+        parts.push(`<circle cx="${cx}" cy="${cy}" r="${stoneR.toFixed(1)}" fill="url(#${v === 1 ? 'bStone' : 'wStone'})" filter="url(#drop)"/>`);
         if (lastMove === idx) {
-          parts.push(`<circle cx="${cx}" cy="${cy}" r="8" fill="none" stroke="${v === 1 ? '#38bdf8' : '#0284c7'}" stroke-width="2.6"/>`);
+          parts.push(`<circle cx="${cx}" cy="${cy}" r="${(stoneR * 0.32).toFixed(1)}" fill="none" stroke="${v === 1 ? '#38bdf8' : '#0284c7'}" stroke-width="2.2"/>`);
         }
       } else if (!state.game_over && legalSet.has(idx)) {
-        // Clickable target + ghost preview
         const ghostFill = state.to_play === 1 ? '#111827' : '#f8fafc';
         parts.push(`
           <g class="cell-hit" data-idx="${idx}">
-            <rect x="${cx - 32}" y="${cy - 32}" width="64" height="64" fill="transparent"/>
-            <circle class="hover-ghost" cx="${cx}" cy="${cy}" r="25" fill="${ghostFill}"/>
+            <rect x="${(cx - hitHalf).toFixed(1)}" y="${(cy - hitHalf).toFixed(1)}" width="${(hitHalf * 2).toFixed(1)}" height="${(hitHalf * 2).toFixed(1)}" fill="transparent"/>
+            <circle class="hover-ghost" cx="${cx}" cy="${cy}" r="${(stoneR * 0.92).toFixed(1)}" fill="${ghostFill}"/>
           </g>
         `);
       }
 
-      // Ownership overlay (renders over both empty squares AND stones to show life/death!)
       if (mctsMatchesBoard && overlayMode === 'ownership' && lastMcts.root_ownership) {
-        const ow = lastMcts.root_ownership[idx]; // +1 Black, -1 White
+        const ow = lastMcts.root_ownership[idx];
         const mag = Math.min(1, Math.abs(ow));
-        if (mag > 0.12) {
-          const sz = 12 + mag * 14;
-          const col = ow > 0 ? `rgba(15, 23, 42, ${0.28 + 0.58 * mag})` : `rgba(248, 250, 252, ${0.28 + 0.58 * mag})`;
-          const border = ow > 0 ? 'rgba(56, 189, 248, 0.7)' : 'rgba(15, 23, 42, 0.5)';
-          parts.push(`<rect x="${(cx - sz / 2).toFixed(1)}" y="${(cy - sz / 2).toFixed(1)}" width="${sz.toFixed(1)}" height="${sz.toFixed(1)}" rx="3" fill="${col}" stroke="${border}" stroke-width="1.2" pointer-events="none"/>`);
+        if (mag > 0.14) {
+          const box = (step * 0.25) + mag * (step * 0.34);
+          const col = ow > 0 ? `rgba(15, 23, 42, ${0.30 + 0.58 * mag})` : `rgba(248, 250, 252, ${0.30 + 0.58 * mag})`;
+          const border = ow > 0 ? 'rgba(56, 189, 248, 0.75)' : 'rgba(15, 23, 42, 0.55)';
+          parts.push(`<rect x="${(cx - box / 2).toFixed(1)}" y="${(cy - box / 2).toFixed(1)}" width="${box.toFixed(1)}" height="${box.toFixed(1)}" rx="2.5" fill="${col}" stroke="${border}" stroke-width="1.1" pointer-events="none"/>`);
         }
       }
     }
@@ -621,7 +631,6 @@ function renderBoard() {
     el.addEventListener('click', () => onCellClick(Number(el.dataset.idx)));
   });
 
-  // Update status & scores
   document.getElementById('move-counter').textContent = `Move ${state.move_count}`;
   document.getElementById('score-b').textContent = state.score.black.toFixed(1);
   document.getElementById('score-w').textContent = state.score.white.toFixed(1);
@@ -640,26 +649,29 @@ function renderBoard() {
 }
 
 function miniBoardSvg(board, highlightAction) {
-  const pad = 16;
-  const step = 19;
-  const parts = [`<svg width="108" height="108" viewBox="0 0 108 108" style="border-radius:6px;display:block;margin:0 auto;">`];
-  parts.push(`<rect x="0" y="0" width="108" height="108" rx="6" fill="#c39557"/>`);
-  for (let i = 0; i < 5; i++) {
+  const sz = boardSize;
+  const W = 114;
+  const pad = sz <= 5 ? 16 : 10;
+  const step = (W - 2 * pad) / (sz - 1);
+  const rStone = step * 0.44;
+  const parts = [`<svg width="${W}" height="${W}" viewBox="0 0 ${W} ${W}" style="border-radius:6px;display:block;margin:0 auto;">`];
+  parts.push(`<rect x="0" y="0" width="${W}" height="${W}" rx="6" fill="#c39557"/>`);
+  for (let i = 0; i < sz; i++) {
     const p = pad + i * step;
-    parts.push(`<line x1="${pad}" y1="${p}" x2="${pad + 4 * step}" y2="${p}" stroke="#3b2912" stroke-width="1"/>`);
-    parts.push(`<line x1="${p}" y1="${pad}" x2="${p}" y2="${pad + 4 * step}" stroke="#3b2912" stroke-width="1"/>`);
+    parts.push(`<line x1="${pad}" y1="${p}" x2="${W - pad}" y2="${p}" stroke="#3b2912" stroke-width="0.8"/>`);
+    parts.push(`<line x1="${p}" y1="${pad}" x2="${p}" y2="${W - pad}" stroke="#3b2912" stroke-width="0.8"/>`);
   }
-  for (let r = 0; r < 5; r++) {
-    for (let c = 0; c < 5; c++) {
-      const idx = r * 5 + c;
+  for (let r = 0; r < sz; r++) {
+    for (let c = 0; c < sz; c++) {
+      const idx = r * sz + c;
       const cx = pad + c * step;
       const cy = pad + r * step;
       const v = board[idx];
       if (v === 1 || v === -1) {
-        parts.push(`<circle cx="${cx}" cy="${cy}" r="7.4" fill="${v === 1 ? '#111827' : '#f8fafc'}" stroke="${v === 1 ? '#000' : '#64748b'}" stroke-width="0.8"/>`);
+        parts.push(`<circle cx="${cx}" cy="${cy}" r="${rStone.toFixed(1)}" fill="${v === 1 ? '#111827' : '#f8fafc'}" stroke="${v === 1 ? '#000' : '#64748b'}" stroke-width="0.6"/>`);
       }
       if (highlightAction === idx) {
-        parts.push(`<circle cx="${cx}" cy="${cy}" r="8.6" fill="none" stroke="#38bdf8" stroke-width="1.8"/>`);
+        parts.push(`<circle cx="${cx}" cy="${cy}" r="${(rStone * 1.15).toFixed(1)}" fill="none" stroke="#38bdf8" stroke-width="1.6"/>`);
       }
     }
   }
@@ -686,6 +698,7 @@ function renderMctsPanel() {
     document.getElementById('score-est-label').textContent =
       sc >= 0 ? `Score Est: B +${sc.toFixed(1)}` : `Score Est: W +${(-sc).toFixed(1)}`;
   }
+
   const moverName = lastMcts.search_mover === 1 ? 'Black' : 'White';
   const isCurrent = state && lastMcts.search_move_count === state.move_count;
   const scopeLabel = isCurrent
@@ -718,7 +731,6 @@ function renderMctsPanel() {
     });
   });
 
-  // Render Principal Variation (s_0 -> s_1 -> s_2 -> s_3 -> s_4)
   const strip = document.getElementById('pv-strip');
   const chosenCand = cands[selectedCandIdx];
   const cards = [];
@@ -833,7 +845,7 @@ async function autoPlayTick() {
   }
   await runAiStep();
   if (autoPlayTimer && state && !state.game_over) {
-    autoPlayTimer = setTimeout(autoPlayTick, 350);
+    autoPlayTimer = setTimeout(autoPlayTick, 300);
   } else {
     stopAutoPlay();
   }
@@ -845,6 +857,7 @@ function loadCustomBoard(boardArr, toPlay, moveCount) {
   lastMove = null;
   lastMcts = null;
   state = {
+    board_size: boardSize,
     board: boardArr,
     to_play: toPlay,
     passes: 0,
@@ -852,9 +865,9 @@ function loadCustomBoard(boardArr, toPlay, moveCount) {
     move_count: moveCount,
     captures_b: 0,
     captures_w: 0,
-    legal_actions: boardArr.map((v, i) => v === 0 ? i : -1).filter(i => i >= 0).concat([25]),
+    legal_actions: boardArr.map((v, i) => v === 0 ? i : -1).filter(i => i >= 0).concat([passAction()]),
     game_over: false,
-    score: { black: 0, white: 2.5, diff: -2.5 },
+    score: { black: 0, white: komi, diff: -komi },
   };
   renderBoard();
   renderMctsPanel();
@@ -862,6 +875,13 @@ function loadCustomBoard(boardArr, toPlay, moveCount) {
 }
 
 function renderInfo(info) {
+  boardSize = info.board_size;
+  komi = info.komi;
+  document.getElementById('main-title').textContent = `Go-JEPA (${boardSize}×${boardSize}) — Spatial World Model + Latent MCTS`;
+  document.getElementById('board-header').textContent = `${boardSize}×${boardSize} Go Board (Komi ${komi})`;
+  document.getElementById('white-area-label').textContent = `White Area (+${komi})`;
+  document.getElementById('latent-code-label').textContent = `s_0 → s_1 → s_2 → s_3 → s_4 ∈ ℝ^{${info.latent_shape.join('×')}}`;
+
   const genLabel = info.generation > 0 ? `Gen ${info.generation} (Self-Play)` : 'Gen 0 (Bootstrap)';
   document.getElementById('model-pills').innerHTML = `
     <span class="pill" style="border-color:var(--accent);color:var(--accent);"><strong>${genLabel}</strong></span>
@@ -870,23 +890,28 @@ function renderInfo(info) {
     <span class="pill">Probe (s₀ / ŝ₁): <strong>${(info.probe_val_acc * 100).toFixed(1)}% / ${(info.probe_imagined_acc * 100).toFixed(1)}%</strong></span>
   `;
 
-  const hist = info.selfplay_history || [];
+  const hist = (info.selfplay_history || []).slice().reverse(); // Newest generation on top
   const tbody = document.getElementById('sp-tbody');
   if (!hist.length) {
-    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted);padding:10px 8px;">No self-play generations yet. Click <strong>+ Run Self-Play Gen</strong> to evolve beyond Gen 0.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted);padding:10px 8px;">No self-play generations yet (Gen 0). Click <strong>+ Run Self-Play Gen</strong> or run <code>go-jepa-train</code>.</td></tr>`;
     return;
   }
   tbody.innerHTML = hist.map(r => {
-    const wr = (r.vs_gen0_win_rate * 100).toFixed(0);
-    const barW = Math.max(4, Math.round(r.vs_gen0_win_rate * 72));
-    const col = r.vs_gen0_win_rate >= 0.7 ? 'var(--emerald)' : (r.vs_gen0_win_rate >= 0.5 ? 'var(--accent)' : 'var(--amber)');
+    let arenaHtml = `<span style="color:var(--muted);">—</span>`;
+    if (r.vs_gen0_wins !== null && r.vs_gen0_wins !== undefined) {
+      const wr = (r.vs_gen0_win_rate * 100).toFixed(0);
+      const barW = Math.max(4, Math.round(r.vs_gen0_win_rate * 64));
+      const col = r.vs_gen0_win_rate >= 0.7 ? 'var(--emerald)' : (r.vs_gen0_win_rate >= 0.5 ? 'var(--accent)' : 'var(--amber)');
+      arenaHtml = `<span class="visit-bar" style="width:${barW}px;background:${col};"></span><strong>${r.vs_gen0_wins}/${r.vs_gen0_games} (${wr}%)</strong>`;
+    }
+    const ownStr = r.own_loss !== undefined ? ` / ${r.own_loss}` : '';
     return `
       <tr>
         <td><strong>Gen ${r.gen}</strong></td>
-        <td>${r.selfplay_games}g · ${r.games_per_s} g/s</td>
-        <td>${r.dyn_loss} / ${r.val_loss}</td>
+        <td>${r.selfplay_games}g · ${r.games_per_s} g/s · ${r.avg_moves}m</td>
+        <td>${r.dyn_loss} / ${r.val_loss}${ownStr}</td>
         <td>${(r.probe_val_acc * 100).toFixed(1)}% / ${(r.probe_imagined_acc * 100).toFixed(1)}%</td>
-        <td><span class="visit-bar" style="width:${barW}px;background:${col};"></span><strong>${r.vs_gen0_wins}/${r.vs_gen0_games} (${wr}%)</strong></td>
+        <td>${arenaHtml}</td>
       </tr>
     `;
   }).join('');
@@ -900,20 +925,29 @@ async function runSelfPlayGen() {
   const stEl = document.getElementById('sp-status');
   btn.disabled = true;
   setBusy(true, 'Running self-play gen…');
-  stEl.textContent = 'Playing 256 batched Latent MCTS self-play games + 8× dihedral training + 20-game arena vs Gen 0 (~25s)…';
+  const nGames = boardSize <= 5 ? 256 : 192;
+  stEl.textContent = `Playing ${nGames} batched Latent MCTS self-play games + 8× dihedral training…`;
   try {
-    const res = await api('/api/selfplay', { n_games: 256, n_sims: 64, steps: 500 });
+    const res = await api('/api/selfplay', { n_games: nGames, n_sims: 64, steps: 500 });
     if (!res.ok) {
       setError(res.error || 'Self-play failed');
       return;
     }
     renderInfo(res.info);
     const r = res.record;
-    stEl.textContent = `Gen ${r.gen} complete in ${r.total_s}s (${r.games_per_s} games/s) — beat Gen 0 ${r.vs_gen0_wins}/${r.vs_gen0_games} (${(r.vs_gen0_win_rate * 100).toFixed(0)}%), probe ${(r.probe_val_acc * 100).toFixed(1)}% / ${(r.probe_imagined_acc * 100).toFixed(1)}%.`;
+    stEl.textContent = `Gen ${r.gen} complete in ${r.total_s}s (${r.games_per_s} games/s) — probe ${(r.probe_val_acc * 100).toFixed(1)}% / ${(r.probe_imagined_acc * 100).toFixed(1)}%.`;
   } finally {
     btn.disabled = false;
     setBusy(false);
   }
+}
+
+async function pollInfoLive() {
+  if (busy) return;
+  try {
+    const info = await api('/api/info');
+    renderInfo(info);
+  } catch (_) {}
 }
 
 async function boot() {
@@ -922,9 +956,9 @@ async function boot() {
   state = info.initial_state;
   renderBoard();
   renderMctsPanel();
+  // Auto-refresh model info every 12s so live background training shows up automatically!
+  setInterval(pollInfoLive, 12000);
 }
-
-document.getElementById('btn-selfplay').addEventListener('click', runSelfPlayGen);
 
 document.getElementById('sims-slider').addEventListener('input', e => {
   document.getElementById('sims-label').textContent = e.target.value;
@@ -938,9 +972,10 @@ document.querySelectorAll('.ov-btn').forEach(btn => {
   });
 });
 
-document.getElementById('btn-pass').addEventListener('click', () => onCellClick(25));
+document.getElementById('btn-pass').addEventListener('click', () => onCellClick(passAction()));
 document.getElementById('btn-ai-step').addEventListener('click', () => { stopAutoPlay(); runAiStep(); });
 document.getElementById('btn-analyze').addEventListener('click', () => { stopAutoPlay(); runAnalyze(); });
+document.getElementById('btn-selfplay').addEventListener('click', runSelfPlayGen);
 
 document.getElementById('btn-autoplay').addEventListener('click', () => {
   if (autoPlayTimer) {
@@ -969,25 +1004,36 @@ document.getElementById('btn-reset').addEventListener('click', async () => {
   lastMove = null;
   lastMcts = null;
   const info = await api('/api/info');
+  renderInfo(info);
   state = info.initial_state;
   renderBoard();
   renderMctsPanel();
 });
 
 document.getElementById('btn-puzzle-cap').addEventListener('click', () => {
-  // 2-Stone White group at C3(12), D3(13) in atari — Black E3(14) captures both!
-  const b = Array(25).fill(0);
-  for (const idx of [7, 8, 11, 17, 18]) b[idx] = 1;
-  for (const idx of [12, 13]) b[idx] = -1;
-  loadCustomBoard(b, 1, 10);
+  const sz = boardSize;
+  const mid = Math.floor(sz / 2);
+  const b = Array(sz * sz).fill(0);
+  // 2-stone White group in atari near center
+  for (const [dr, dc] of [[-1,0],[-1,1],[0,-1],[1,0],[1,1]]) {
+    b[(mid + dr) * sz + (mid + dc)] = 1;
+  }
+  b[mid * sz + mid] = -1;
+  b[mid * sz + (mid + 1)] = -1;
+  loadCustomBoard(b, 1, 14);
 });
 
 document.getElementById('btn-puzzle-fight').addEventListener('click', () => {
-  // Tactical center clash
-  const b = Array(25).fill(0);
-  for (const idx of [6, 12, 16, 17]) b[idx] = 1;
-  for (const idx of [7, 11, 13, 18]) b[idx] = -1;
-  loadCustomBoard(b, 1, 8);
+  const sz = boardSize;
+  const mid = Math.floor(sz / 2);
+  const b = Array(sz * sz).fill(0);
+  for (const [dr, dc] of [[-1,-1],[0,0],[1,-1],[1,0]]) {
+    b[(mid + dr) * sz + (mid + dc)] = 1;
+  }
+  for (const [dr, dc] of [[-1,0],[0,-1],[0,1],[1,1]]) {
+    b[(mid + dr) * sz + (mid + dc)] = -1;
+  }
+  loadCustomBoard(b, 1, 12);
 });
 
 boot();
