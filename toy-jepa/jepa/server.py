@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from jepa.model import LATENT_DIM, ToyJEPAEngine
-from jepa.sim import BallState, render_frame, step_physics
+from jepa.sim import BARRIER, BallState, is_valid_pos, render_frame, step_physics
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -59,6 +59,7 @@ def make_handler(engine: ToyJEPAEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(
                     {
                         "latent_dim": LATENT_DIM,
+                        "barrier": list(BARRIER),
                         "train_ms": round(engine.train_ms, 1),
                         "history": engine.train_history,
                         "probe": {
@@ -80,7 +81,7 @@ def make_handler(engine: ToyJEPAEngine) -> type[BaseHTTPRequestHandler]:
                         prev = _parse_state(body["prev"])
                         curr = _parse_state(body["curr"])
                         goal = (float(body["goal"]["x"]), float(body["goal"]["y"]))
-                        horizon = int(body.get("horizon", 8))
+                        horizon = int(body.get("horizon", 16))
                         plan = engine.plan_mpc(prev, curr, goal, horizon=horizon)
                         nxt = step_physics(curr, (plan["action"][0], plan["action"][1]))
                         f_prev = render_frame(curr.x, curr.y)
@@ -126,18 +127,18 @@ def make_handler(engine: ToyJEPAEngine) -> type[BaseHTTPRequestHandler]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Interactive Toy JEPA Bouncing-Ball World Model (MLX)")
-    parser.add_argument("--steps", type=int, default=1500)
-    parser.add_argument("--episodes", type=int, default=1200)
+    parser.add_argument("--steps", type=int, default=2000)
+    parser.add_argument("--episodes", type=int, default=1800)
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8766)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
 
     print(
-        f"Training ToyJEPA (R^{LATENT_DIM}, {args.episodes} episodes, {args.steps} steps, 6-step unroll, ZERO coordinates)...",
+        f"Training ToyJEPA (R^{LATENT_DIM}, {args.episodes} episodes, {args.steps} steps, 8-step unroll, barrier arena, ZERO coordinates)...",
         file=sys.stderr,
     )
-    engine = ToyJEPAEngine(steps=args.steps, n_episodes=args.episodes, unroll_k=6)
+    engine = ToyJEPAEngine(steps=args.steps, n_episodes=args.episodes, unroll_k=8)
     assert engine.probe is not None
     print(
         f"Trained in {engine.train_ms / 1000:.2f}s | pred_loss={engine.train_history[-1]['pred']} | "

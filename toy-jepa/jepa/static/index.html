@@ -258,7 +258,7 @@
         <div class="stat-box">
           <div class="lbl">Plan Latency</div>
           <div class="val" id="st-ms" style="color:var(--amber)">—</div>
-          <div class="sub">192 CEM rollouts</div>
+          <div class="sub">512 CEM rollouts</div>
         </div>
       </div>
     </div>
@@ -296,9 +296,10 @@ let MODE = "mpc"; // "mpc" | "bounce"
 let PLAYING = false;
 let PLAY_TIMER = null;
 let SHOW_ENERGY = true;
+let BARRIER = [0.46, 0.54, 0.30, 1.0];
 
-let PREV = { x: 0.22, y: 0.24, vx: 0.0, vy: 0.0 };
-let CURR = { x: 0.22, y: 0.24, vx: 0.0, vy: 0.0 };
+let PREV = { x: 0.22, y: 0.76, vx: 0.0, vy: 0.0 };
+let CURR = { x: 0.22, y: 0.76, vx: 0.0, vy: 0.0 };
 let GOAL = { x: 0.78, y: 0.76 };
 let LAST_PLAN = null;
 let LAST_ROLLOUT = null;
@@ -321,9 +322,10 @@ async function post(url, body) {
 
 async function boot() {
   const info = await (await fetch("/api/info")).json();
-  document.getElementById("header-pill").textContent = `ℝ^${info.latent_dim} · Pixel-Only · Zero Decoder`;
+  if (info.barrier) BARRIER = info.barrier;
+  document.getElementById("header-pill").textContent = `ℝ^${info.latent_dim} · Barrier Arena · Pixel-Only · Zero Decoder`;
   document.getElementById("header-meta").textContent =
-    `Trained in ${(info.train_ms / 1000).toFixed(1)}s on M4 Pro MLX · 6-step unrolled VICReg-JEPA`;
+    `Trained in ${(info.train_ms / 1000).toFixed(1)}s on M4 Pro MLX · 8-step unrolled VICReg-JEPA`;
   document.getElementById("st-r2p").textContent = info.probe.r2_pos.toFixed(3);
   document.getElementById("st-mae").textContent = `MAE ${info.probe.mae_pos.toFixed(3)}`;
   document.getElementById("st-r2v").textContent = info.probe.r2_vel.toFixed(3);
@@ -348,18 +350,17 @@ function renderManifold(mp) {
   const sy = y => H - pad - ((y - minY) / Math.max(maxY - minY, 1e-5)) * (H - 2 * pad);
 
   let html = "";
-  // Mesh grid lines connecting adjacent (x, y) cells
-  for (let r = 0; r < N; r++) {
-    for (let c = 0; c < N; c++) {
-      const a = pts[r * N + c];
-      if (c + 1 < N) {
-        const b = pts[r * N + (c + 1)];
-        html += `<line x1="${sx(a.pc1).toFixed(1)}" y1="${sy(a.pc2).toFixed(1)}" x2="${sx(b.pc1).toFixed(1)}" y2="${sy(b.pc2).toFixed(1)}" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="1"/>`;
-      }
-      if (r + 1 < N) {
-        const b = pts[(r + 1) * N + c];
-        html += `<line x1="${sx(a.pc1).toFixed(1)}" y1="${sy(a.pc2).toFixed(1)}" x2="${sx(b.pc1).toFixed(1)}" y2="${sy(b.pc2).toFixed(1)}" stroke="#a78bfa" stroke-opacity="0.35" stroke-width="1"/>`;
-      }
+  const byRC = new Map();
+  for (const p of pts) byRC.set(`${p.r},${p.c}`, p);
+  // Mesh grid lines connecting adjacent valid (r, c) cells (omitting barrier gap!)
+  for (const a of pts) {
+    const right = byRC.get(`${a.r},${a.c + 1}`);
+    if (right) {
+      html += `<line x1="${sx(a.pc1).toFixed(1)}" y1="${sy(a.pc2).toFixed(1)}" x2="${sx(right.pc1).toFixed(1)}" y2="${sy(right.pc2).toFixed(1)}" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1"/>`;
+    }
+    const down = byRC.get(`${a.r + 1},${a.c}`);
+    if (down) {
+      html += `<line x1="${sx(a.pc1).toFixed(1)}" y1="${sy(a.pc2).toFixed(1)}" x2="${sx(down.pc1).toFixed(1)}" y2="${sy(down.pc2).toFixed(1)}" stroke="#a78bfa" stroke-opacity="0.38" stroke-width="1"/>`;
     }
   }
   for (const p of pts) {
@@ -393,7 +394,7 @@ async function refreshEnergy(action = [0, 0]) {
 
 async function stepOnce() {
   if (MODE === "mpc") {
-    const res = await post("/api/plan_step", { prev: PREV, curr: CURR, goal: GOAL, horizon: 8 });
+    const res = await post("/api/plan_step", { prev: PREV, curr: CURR, goal: GOAL, horizon: 16 });
     PREV = res.prev;
     CURR = res.curr;
     LAST_PLAN = res.plan;
@@ -463,6 +464,28 @@ function drawArena() {
     ctx.beginPath(); ctx.moveTo((W * i) / 4, 0); ctx.lineTo((W * i) / 4, H); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(0, (H * i) / 4); ctx.lineTo(W, (H * i) / 4); ctx.stroke();
   }
+
+  // Solid Central Barrier Wall
+  const [bx0, bx1, by0, by1] = BARRIER;
+  ctx.fillStyle = "#263147";
+  ctx.fillRect(px(bx0), py(by0), px(bx1 - bx0), py(by1 - by0));
+  ctx.strokeStyle = "#64748b";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(px(bx0), py(by0), px(bx1 - bx0), py(by1 - by0));
+  // Diagonal hazard stripes inside barrier
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(px(bx0), py(by0), px(bx1 - bx0), py(by1 - by0));
+  ctx.clip();
+  ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+  ctx.lineWidth = 2;
+  for (let y = py(by0) - 40; y < py(by1) + 40; y += 14) {
+    ctx.beginPath();
+    ctx.moveTo(px(bx0) - 10, y);
+    ctx.lineTo(px(bx1) + 10, y + 28);
+    ctx.stroke();
+  }
+  ctx.restore();
 
   if (MODE === "mpc") {
     // Goal crosshair
@@ -595,9 +618,9 @@ document.getElementById("btn-play").onclick = () => setPlaying(!PLAYING);
 document.getElementById("btn-step").onclick = () => stepOnce();
 document.getElementById("btn-reset").onclick = () => {
   setPlaying(false);
-  PREV = { x: 0.20, y: 0.22, vx: 0.0, vy: 0.0 };
-  CURR = { x: 0.20, y: 0.22, vx: 0.0, vy: 0.0 };
-  GOAL = { x: 0.80, y: 0.78 };
+  PREV = { x: 0.22, y: 0.76, vx: 0.0, vy: 0.0 };
+  CURR = { x: 0.22, y: 0.76, vx: 0.0, vy: 0.0 };
+  GOAL = { x: 0.78, y: 0.76 };
   TRAIL = [];
   stepOnce();
 };

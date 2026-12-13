@@ -10,9 +10,9 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 
-from jepa.sim import BallState, render_frame, render_goal_obs, render_obs, sample_episodes, step_physics
+from jepa.sim import BARRIER, BallState, is_valid_pos, render_frame, render_goal_obs, render_obs, sample_episodes, step_physics
 
-LATENT_DIM = 6
+LATENT_DIM = 8
 
 
 class PixelEncoder(nn.Module):
@@ -140,7 +140,7 @@ def fit_linear_probe(encoder: PixelEncoder, obs: np.ndarray, states: np.ndarray)
 class ToyJEPAEngine:
     """Trains ToyJEPA from raw pixels, fits read-only diagnostic probe, and runs live latent-space MPC planning."""
 
-    def __init__(self, *, steps: int = 1500, n_episodes: int = 1200, unroll_k: int = 6) -> None:
+    def __init__(self, *, steps: int = 2000, n_episodes: int = 1800, unroll_k: int = 8) -> None:
         self.model = ToyJEPA(LATENT_DIM)
         self.target_encoder = PixelEncoder(LATENT_DIM)
         self.target_encoder.update(self.model.encoder.parameters())
@@ -160,7 +160,7 @@ class ToyJEPAEngine:
 
         self.target_encoder.update(blend(self.target_encoder.parameters(), self.model.encoder.parameters()))
 
-    def train(self, *, steps: int = 1200, n_episodes: int = 1000, unroll_k: int = 6, batch_size: int = 64) -> None:
+    def train(self, *, steps: int = 2000, n_episodes: int = 1800, unroll_k: int = 8, batch_size: int = 64) -> None:
         t0 = time.perf_counter()
         obs_np, act_np, st_np = sample_episodes(n_episodes, horizon=unroll_k, seed=42)
         eval_obs, eval_act, eval_st = sample_episodes(120, horizon=unroll_k, seed=999)
@@ -217,14 +217,15 @@ class ToyJEPAEngine:
         self._build_manifold_pca()
 
     def _build_manifold_pca(self) -> None:
-        """Encode an 11x11 static grid of ball positions to visualize the learned 32-D latent manifold via PCA."""
-        coords = np.linspace(0.12, 0.88, 11, dtype=np.float32)
+        """Encode an 11x11 static grid of valid ball positions to visualize the learned latent manifold via PCA."""
+        coords = np.linspace(0.11, 0.89, 11, dtype=np.float32)
         grid_obs = []
-        grid_xy = []
-        for y in coords:
-            for x in coords:
-                grid_obs.append(render_goal_obs(float(x), float(y)))
-                grid_xy.append((float(x), float(y)))
+        grid_meta = []
+        for r, y in enumerate(coords):
+            for c, x in enumerate(coords):
+                if is_valid_pos(float(x), float(y)):
+                    grid_obs.append(render_goal_obs(float(x), float(y)))
+                    grid_meta.append((r, c, float(x), float(y)))
         Z = self.model.encoder(mx.array(np.stack(grid_obs, axis=0)))
         mx.eval(Z)
         X = np.array(Z.tolist(), dtype=np.float32)
@@ -236,12 +237,14 @@ class ToyJEPAEngine:
             "var_pct": round(100.0 * float(S[0] ** 2 + S[1] ** 2) / max(vt, 1e-8), 1),
             "points": [
                 {
-                    "x": round(grid_xy[i][0], 3),
-                    "y": round(grid_xy[i][1], 3),
+                    "r": grid_meta[i][0],
+                    "c": grid_meta[i][1],
+                    "x": round(grid_meta[i][2], 3),
+                    "y": round(grid_meta[i][3], 3),
                     "pc1": round(float(proj[i, 0]), 3),
                     "pc2": round(float(proj[i, 1]), 3),
                 }
-                for i in range(len(grid_xy))
+                for i in range(len(grid_meta))
             ],
         }
 
@@ -277,11 +280,12 @@ class ToyJEPAEngine:
         curr_state: BallState,
         goal_xy: tuple[float, float],
         *,
-        horizon: int = 10,
-        n_samples: int = 192,
-        n_iters: int = 4,
+        horizon: int = 16,
+        n_segments: int = 4,
+        n_samples: int = 512,
+        n_iters: int = 5,
     ) -> dict[str, Any]:
-        """Cross-Entropy Method (CEM) planning purely in 32-D latent space: min ||s_H - s_goal||^2."""
+        """Hierarchical waypoint CEM planning purely in latent space: finds curved detours around the barrier!"""
         assert self.probe is not None
         t0 = time.perf_counter()
 
@@ -292,43 +296,55 @@ class ToyJEPAEngine:
         s0_b = mx.broadcast_to(s0, (n_samples, LATENT_DIM))
         sg_b = mx.broadcast_to(s_goal, (n_samples, LATENT_DIM))
 
-        mean = np.zeros((horizon, 2), dtype=np.float32)
-        std = np.ones((horizon, 2), dtype=np.float32) * 0.85
+        seg_len = max(1, horizon // n_segments)
+        actual_h = seg_len * n_segments
+        mean = np.zeros((n_segments, 2), dtype=np.float32)
+        std = np.ones((n_segments, 2), dtype=np.float32) * 0.95
         rng = np.random.default_rng()
 
-        best_actions = np.zeros((horizon, 2), dtype=np.float32)
+        best_actions = np.zeros((actual_h, 2), dtype=np.float32)
         best_energy = 1e9
         best_traj_latents = None
         sample_trajs: list[list[dict[str, float]]] = []
 
         for it in range(n_iters):
-            acts_np = np.clip(rng.normal(mean[None, :, :], std[None, :, :], size=(n_samples, horizon, 2)), -1.0, 1.0).astype(np.float32)
-            # Always include zero-action & current mean as candidates
-            acts_np[0] = 0.0
-            acts_np[1] = np.clip(mean, -1.0, 1.0)
+            seg_acts = np.clip(
+                rng.normal(mean[None, :, :], std[None, :, :], size=(n_samples, n_segments, 2)),
+                -1.0,
+                1.0,
+            ).astype(np.float32)
+            # Keep 20% global exploration on early iters so CEM discovers non-convex detours around the wall!
+            if it < n_iters - 1:
+                n_exp = n_samples // 5
+                seg_acts[:n_exp] = rng.uniform(-1.0, 1.0, size=(n_exp, n_segments, 2)).astype(np.float32)
+            seg_acts[0] = 0.0
+            seg_acts[1] = np.clip(mean, -1.0, 1.0)
+
+            acts_np = np.repeat(seg_acts, seg_len, axis=1)  # [N, actual_h, 2]
             acts_mx = mx.array(acts_np)
 
-            roll = self.model.rollout(s0_b, acts_mx)  # list of H arrays [N, D]
-            # Energy = terminal distance to s_goal + small terminal-region pull + tiny control effort
-            e_final = mx.sum((roll[-1] - sg_b) ** 2, axis=-1)
-            e_mid = mx.sum((roll[horizon // 2] - sg_b) ** 2, axis=-1)
-            e_effort = 0.04 * mx.sum(acts_mx * acts_mx, axis=(1, 2))
-            energies = e_final + 0.25 * e_mid + e_effort
+            roll = self.model.rollout(s0_b, acts_mx)  # list of actual_h arrays [N, D]
+            roll_stack = mx.stack(roll, axis=1)  # [N, H, D]
+            step_dists = mx.sum((roll_stack - sg_b[:, None, :]) ** 2, axis=-1)  # [N, H]
+            # Reward reaching goal at ANY step t <= H + staying near goal at terminal step
+            e_min = mx.min(step_dists, axis=-1)
+            e_final = step_dists[:, -1]
+            e_effort = 0.02 * mx.sum(acts_mx * acts_mx, axis=(1, 2))
+            energies = 0.7 * e_final + 0.5 * e_min + e_effort
             mx.eval(energies)
 
             e_np = np.array(energies.tolist(), dtype=np.float32)
             order = np.argsort(e_np)
-            elites = acts_np[order[:24]]
+            elites = seg_acts[order[:32]]
             mean = elites.mean(axis=0)
-            std = np.maximum(elites.std(axis=0), 0.08)
+            std = np.maximum(elites.std(axis=0), 0.12)
 
             if float(e_np[order[0]]) < best_energy:
                 best_energy = float(e_np[order[0]])
                 best_actions = acts_np[order[0]].copy()
-                # Decode top-1 and a few sample rollouts for UI display on final iter
             if it == n_iters - 1:
-                pick_idxs = [int(order[0]), int(order[3]), int(order[8]), int(order[20]), int(order[-1])]
-                stacked = mx.stack([s0_b] + roll, axis=1)  # [N, H+1, D]
+                pick_idxs = [int(order[0]), int(order[4]), int(order[12]), int(order[30]), int(order[80])]
+                stacked = mx.concatenate([s0_b[:, None, :], roll_stack], axis=1)  # [N, H+1, D]
                 mx.eval(stacked)
                 st_np = np.array(stacked.tolist(), dtype=np.float32)
                 for pi in pick_idxs:
