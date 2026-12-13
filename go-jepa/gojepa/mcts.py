@@ -106,8 +106,9 @@ def run_latent_mcts(
                 path.append(node)
                 continue
 
-            # Expansion: ask JEPA Predictor "what happens if I play `best_a`?" (ZERO Go rules!)
-            s_next = model.predictor(node.latent, ACTION_LUT[best_a])
+            # Expansion: ask JEPA Predictor "what happens if `node.to_play` plays `best_a`?" (ZERO Go rules!)
+            color_idx = 0 if node.to_play == BLACK else 1
+            s_next = model.predictor(node.latent, ACTION_LUT[color_idx, best_a])
             pl_next, vb_next = model.heads(s_next)
             mx.eval(s_next, pl_next, vb_next)
 
@@ -183,6 +184,8 @@ def run_latent_mcts(
     s0_np = np.array(s0[0].tolist(), dtype=np.float32)
     return {
         "action": chosen,
+        "search_move_count": state.move_count,
+        "search_mover": state.to_play,
         "visits": [int(x) for x in visit_counts.tolist()],
         "priors": [round(float(x), 4) for x in priors0.tolist()],
         "root_win_black": round(0.5 * (root_val_black + 1.0), 3),

@@ -17,19 +17,25 @@ HIDDEN_C = 48  # Internal conv width for encoder & dynamics predictor
 
 
 def _build_action_lut() -> mx.array:
-    lut = np.zeros((N_ACTIONS, 1, BOARD_SIZE, BOARD_SIZE, 2), dtype=np.float32)
-    for a in range(N_CELLS):
-        lut[a, 0, a // BOARD_SIZE, a % BOARD_SIZE, 0] = 1.0
-    lut[PASS_ACTION, 0, :, :, 1] = 1.0
+    """Color-conditioned action LUT: shape [2, N_ACTIONS, 1, 5, 5, 4].
+    dim 0: 0 = BLACK (+1), 1 = WHITE (-1)
+    channels: [black_move_loc, white_move_loc, black_pass, white_pass]
+    """
+    lut = np.zeros((2, N_ACTIONS, 1, BOARD_SIZE, BOARD_SIZE, 4), dtype=np.float32)
+    for color_idx in (0, 1):
+        for a in range(N_CELLS):
+            lut[color_idx, a, 0, a // BOARD_SIZE, a % BOARD_SIZE, color_idx] = 1.0
+        lut[color_idx, PASS_ACTION, 0, :, :, 2 + color_idx] = 1.0
     return mx.array(lut)
 
 
 ACTION_LUT = _build_action_lut()
 
 
-def _action_planes(actions: mx.array) -> mx.array:
-    """Convert [B] int32 action IDs (0..25) into [B, 5, 5, 2] spatial planes: [move_loc, is_pass]."""
-    return ACTION_LUT[actions][:, 0]
+def _action_planes(actions: mx.array, is_black: mx.array) -> mx.array:
+    """Convert [B] action IDs and [B] bool/int is_black flags into [B, 5, 5, 4] spatial action planes."""
+    color_idx = mx.where(is_black > 0.5, 0, 1)
+    return ACTION_LUT[color_idx, actions][:, 0]
 
 
 class ResBlock2D(nn.Module):
@@ -70,7 +76,7 @@ class GoPredictor(nn.Module):
 
     def __init__(self, c: int = LATENT_C, h_dim: int = HIDDEN_C) -> None:
         super().__init__()
-        self.fuse = nn.Conv2d(c + 2, h_dim, kernel_size=3, stride=1, padding=1)
+        self.fuse = nn.Conv2d(c + 4, h_dim, kernel_size=3, stride=1, padding=1)
         self.b1 = ResBlock2D(h_dim)
         self.b2 = ResBlock2D(h_dim)
         self.b3 = ResBlock2D(h_dim)
@@ -95,20 +101,22 @@ class GoValuePolicyHead(nn.Module):
         self.p_cell = nn.Conv2d(8, 1, kernel_size=1, stride=1, padding=0)
         self.p_pass = nn.Linear(c, 1)
 
-        # Value head (predicts Black win outcome in [-1, +1])
-        self.v_fc1 = nn.Linear(c * 2, 64)
+        # Spatial value head (preserves exact 5x5 geometry: [B, 5, 5, 4] -> 100 -> 64 -> 1)
+        self.v_conv = nn.Conv2d(c, 4, kernel_size=1, stride=1, padding=0)
+        self.v_fc1 = nn.Linear(N_CELLS * 4, 64)
         self.v_fc2 = nn.Linear(64, 1)
 
     def __call__(self, s: mx.array) -> tuple[mx.array, mx.array]:
         # s: [B, 5, 5, C]
+        bsz = s.shape[0]
         ph = nn.gelu(self.p_conv(s))
-        cell_logits = self.p_cell(ph).reshape(s.shape[0], N_CELLS)  # [B, 25]
+        cell_logits = self.p_cell(ph).reshape(bsz, N_CELLS)  # [B, 25]
         mean_pool = mx.mean(s, axis=(1, 2))  # [B, C]
-        max_pool = mx.max(s, axis=(1, 2))    # [B, C]
         pass_logit = self.p_pass(mean_pool)  # [B, 1]
         policy_logits = mx.concatenate([cell_logits, pass_logit], axis=-1)  # [B, 26]
 
-        vh = nn.gelu(self.v_fc1(mx.concatenate([mean_pool, max_pool], axis=-1)))
+        vf = nn.gelu(self.v_conv(s)).reshape(bsz, N_CELLS * 4)
+        vh = nn.gelu(self.v_fc1(vf))
         val_black = mx.tanh(self.v_fc2(vh)).squeeze(-1)  # [B] in [-1, +1] (+1 = Black wins)
         return policy_logits, val_black
 
@@ -181,8 +189,9 @@ def fit_stone_probe(
     val_pred = np.argmax(Z[split:] @ W + b, axis=-1)
     val_acc = float(np.mean(val_pred == Y_cls[split:]))
 
-    # Now test on 1-step IMAGINED latent states s_1 = Predictor(s_0, a_0) (ZERO rules engine!)
-    ap0 = _action_planes(mx.array(eval_actions[:, 0]))
+    # Now test on 1-step IMAGINED latent states s_1 = Predictor(s_0, a_0, color_0) (ZERO rules engine!)
+    is_black0 = mx.array(eval_boards[:, 0, 0, 0, 2], dtype=mx.float32)
+    ap0 = _action_planes(mx.array(eval_actions[:, 0]), is_black0)
     s1_hat = model.predictor(z0, ap0)
     mx.eval(s1_hat)
     Z1 = np.array(s1_hat.tolist(), dtype=np.float32).reshape(-1, LATENT_C)
@@ -209,15 +218,16 @@ class GoJEPAEngine:
         ev_b, ev_a, _, ev_raw = generate_go_dataset(n_games=120, unroll_k=unroll_k, seed=999)
         self.n_windows = len(tr_b)
 
-        # Precompute action planes for all training windows for blazing fast Metal steps
-        tr_ap = np.zeros((len(tr_a), unroll_k, BOARD_SIZE, BOARD_SIZE, 2), dtype=np.float32)
+        # Precompute color-conditioned action planes [M, K, 5, 5, 4] for fast Metal steps
+        tr_ap = np.zeros((len(tr_a), unroll_k, BOARD_SIZE, BOARD_SIZE, 4), dtype=np.float32)
         for i in range(len(tr_a)):
             for k in range(unroll_k):
                 a = int(tr_a[i, k])
+                color_idx = 0 if tr_b[i, k, 0, 0, 2] > 0.5 else 1
                 if a == PASS_ACTION:
-                    tr_ap[i, k, :, :, 1] = 1.0
+                    tr_ap[i, k, :, :, 2 + color_idx] = 1.0
                 else:
-                    tr_ap[i, k, a // BOARD_SIZE, a % BOARD_SIZE, 0] = 1.0
+                    tr_ap[i, k, a // BOARD_SIZE, a % BOARD_SIZE, color_idx] = 1.0
 
         opt = optim.AdamW(learning_rate=2.5e-3, weight_decay=1e-4)
 

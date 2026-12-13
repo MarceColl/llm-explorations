@@ -531,8 +531,9 @@ function renderBoard() {
   }
 
   const legalSet = new Set(state.legal_actions || []);
-  const maxVisits = lastMcts ? Math.max(1, ...lastMcts.visits.slice(0, 25)) : 1;
-  const maxPrior = lastMcts ? Math.max(0.01, ...lastMcts.priors.slice(0, 25)) : 1;
+  const mctsMatchesBoard = lastMcts && lastMcts.search_move_count === state.move_count;
+  const maxVisits = mctsMatchesBoard ? Math.max(1, ...lastMcts.visits.slice(0, 25)) : 1;
+  const maxPrior = mctsMatchesBoard ? Math.max(0.01, ...lastMcts.priors.slice(0, 25)) : 1;
 
   for (let r = 0; r < 5; r++) {
     for (let c = 0; c < 5; c++) {
@@ -541,8 +542,8 @@ function renderBoard() {
       const cy = pad + r * step;
       const v = state.board[idx];
 
-      // Overlay heat on empty cells
-      if (v === 0 && lastMcts && overlayMode !== 'off') {
+      // Overlay heat on empty cells ONLY when lastMcts matches the current board
+      if (v === 0 && mctsMatchesBoard && overlayMode !== 'off') {
         const val = overlayMode === 'visits' ? lastMcts.visits[idx] : lastMcts.priors[idx];
         const norm = overlayMode === 'visits' ? val / maxVisits : val / maxPrior;
         if (val > 0 && norm > 0.04) {
@@ -638,7 +639,12 @@ function renderMctsPanel() {
   document.getElementById('win-b-pct').textContent = `${wb}%`;
   document.getElementById('win-w-pct').textContent = `${ww}%`;
   document.getElementById('eval-fill').style.width = `${wb}%`;
-  document.getElementById('mcts-timing').textContent = `${lastMcts.n_sims} latent sims in ${lastMcts.search_ms} ms`;
+  const moverName = lastMcts.search_mover === 1 ? 'Black' : 'White';
+  const isCurrent = state && lastMcts.search_move_count === state.move_count;
+  const scopeLabel = isCurrent
+    ? `Live (${moverName}, Move ${lastMcts.search_move_count})`
+    : `${moverName}'s search from Move ${lastMcts.search_move_count} → played ${actionLabel(lastMcts.action)}`;
+  document.getElementById('mcts-timing').textContent = `${scopeLabel} · ${lastMcts.n_sims} sims in ${lastMcts.search_ms} ms`;
 
   const cands = lastMcts.candidates || [];
   if (selectedCandIdx >= cands.length) selectedCandIdx = 0;
