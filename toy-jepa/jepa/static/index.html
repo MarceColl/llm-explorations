@@ -1,0 +1,613 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Toy JEPA — Pixel-Only 2D World Model &amp; Latent Energy Planner</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #121722;
+    --panel2: #171e2d;
+    --border: #232d42;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --dim: #5c6b84;
+    --cyan: #38bdf8;
+    --amber: #f59e0b;
+    --green: #34d399;
+    --rose: #fb7185;
+    --violet: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: #0d111a;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.14);
+    color: var(--cyan);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .meta { font-family: var(--mono); font-size: 11px; color: var(--muted); }
+
+  .wrap {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 16px 18px 32px;
+    display: grid;
+    grid-template-columns: 500px 1fr;
+    gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 1020px) { .wrap { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-bottom: 9px;
+    gap: 8px;
+  }
+
+  .controls {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+    align-items: center;
+  }
+  button {
+    font-family: var(--sans);
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--panel2);
+    color: var(--text);
+    padding: 6px 11px;
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  button:hover { border-color: #3a4c6e; background: #1d2638; }
+  button.primary { background: linear-gradient(135deg, #0284c7, #38bdf8); border-color: transparent; color: #05101a; }
+  button.active { background: rgba(167, 139, 250, 0.2); border-color: var(--violet); color: #fff; }
+  label.chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    cursor: pointer;
+    margin-left: auto;
+  }
+
+  canvas#arena {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    display: block;
+    border-radius: 8px;
+    border: 1px solid #26334d;
+    background: #070a10;
+    cursor: crosshair;
+  }
+  .arena-hint {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--dim);
+    margin-top: 7px;
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .right-col { display: flex; flex-direction: column; gap: 12px; }
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  @media (max-width: 680px) { .stats-grid { grid-template-columns: repeat(2, 1fr); } }
+  .stat-box {
+    background: #0b0f18;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+  }
+  .stat-box .lbl { font-size: 10px; color: var(--dim); text-transform: uppercase; }
+  .stat-box .val { font-size: 16px; font-weight: 700; margin-top: 2px; color: var(--green); }
+  .stat-box .sub { font-size: 10px; color: var(--muted); margin-top: 1px; }
+
+  .sub-grid {
+    display: grid;
+    grid-template-columns: 185px 1fr;
+    gap: 12px;
+    align-items: start;
+  }
+  @media (max-width: 680px) { .sub-grid { grid-template-columns: 1fr; } }
+
+  canvas#pixels {
+    width: 160px;
+    height: 160px;
+    image-rendering: pixelated;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: #05070b;
+    display: block;
+  }
+
+  svg#manifold {
+    width: 100%;
+    height: 295px;
+    display: block;
+    background: #070a10;
+    border-radius: 8px;
+    border: 1px solid #1b2436;
+  }
+
+  .legend-row {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-top: 6px;
+  }
+  .sw { display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 4px; border-radius: 2px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span>Toy JEPA — Bouncing-Ball World Model</span>
+    <span class="pill" id="header-pill">R⁶ · Pixel-Only · Zero Decoder</span>
+  </div>
+  <div class="meta" id="header-meta">Loading model stats…</div>
+</header>
+
+<div class="wrap">
+  <!-- LEFT: Interactive Physics + Latent MPC Arena -->
+  <div class="card">
+    <div class="card-title">
+      <span id="arena-title">Latent-Space MPC Arena</span>
+      <span class="meta" id="step-meta">Click anywhere to place Goal</span>
+    </div>
+
+    <div class="controls">
+      <button class="active" id="mode-mpc">1. MPC Plan to Goal</button>
+      <button id="mode-bounce">2. Open-Loop Wall Bounce</button>
+      <button class="primary" id="btn-play">▶ Play</button>
+      <button id="btn-step">Step +1</button>
+      <button id="btn-reset">Reset</button>
+      <label class="chk"><input type="checkbox" id="chk-energy" checked />Energy Map</label>
+    </div>
+
+    <canvas id="arena" width="460" height="460"></canvas>
+
+    <div class="legend-row">
+      <span><i class="sw" style="background:var(--green)"></i>True Ball / True Bounce</span>
+      <span><i class="sw" style="background:var(--cyan)"></i>JEPA Latent Rollout (no pixels!)</span>
+      <span><i class="sw" style="background:var(--amber)"></i>Chosen Thrust a₀</span>
+      <span><i class="sw" style="background:#3b82f6"></i>Low-Energy Valley</span>
+    </div>
+    <div class="arena-hint">
+      <span id="hint-left">Click arena → moves Goal (JEPA encodes goal pixel image &amp; minimizes ‖ŝ_H - s_goal‖²).</span>
+      <span id="hint-right"></span>
+    </div>
+  </div>
+
+  <!-- RIGHT: Emergent Physics Metrics, Raw 32x32 Pixel Input & Unfolded Latent Manifold -->
+  <div class="right-col">
+    <div class="card">
+      <div class="card-title">
+        <span>Emergent Physics (Frozen Linear Probe — NEVER seen during JEPA training)</span>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-box">
+          <div class="lbl">Position R²</div>
+          <div class="val" id="st-r2p">—</div>
+          <div class="sub" id="st-mae">MAE —</div>
+        </div>
+        <div class="stat-box">
+          <div class="lbl">Velocity R²</div>
+          <div class="val" id="st-r2v" style="color:var(--cyan)">—</div>
+          <div class="sub">from 2 frames</div>
+        </div>
+        <div class="stat-box">
+          <div class="lbl">Latent Pred MSE</div>
+          <div class="val" id="st-pred" style="color:var(--violet)">—</div>
+          <div class="sub" id="st-var">var loss —</div>
+        </div>
+        <div class="stat-box">
+          <div class="lbl">Plan Latency</div>
+          <div class="val" id="st-ms" style="color:var(--amber)">—</div>
+          <div class="sub">192 CEM rollouts</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>What JEPA Actually Sees (32×32 Raw Pixels) &amp; Live Plan Telemetry</span>
+      </div>
+      <div class="sub-grid">
+        <div>
+          <canvas id="pixels" width="32" height="32"></canvas>
+          <div class="meta" style="margin-top:5px">Cyan = frame t-1 · White = frame t<br/>Zero (x,y,vx,vy) inputs!</div>
+        </div>
+        <div style="font-family:var(--mono);font-size:11.5px;display:flex;flex-direction:column;gap:6px" id="telemetry">
+          <div>Loading…</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <span>Learned ℝ⁶ Latent Manifold (11×11 Pixel Grid → PCA 2D)</span>
+        <span class="meta" id="pca-var">—</span>
+      </div>
+      <svg id="manifold" viewBox="0 0 560 295"></svg>
+      <div class="meta" style="margin-top:6px">
+        121 static pixel images encoded by frozen E_θ, connected along true (x, y) neighbors. An unfolded 2D mesh proves JEPA discovered 2D space purely from predicting latent dynamics.
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let MODE = "mpc"; // "mpc" | "bounce"
+let PLAYING = false;
+let PLAY_TIMER = null;
+let SHOW_ENERGY = true;
+
+let PREV = { x: 0.22, y: 0.24, vx: 0.0, vy: 0.0 };
+let CURR = { x: 0.22, y: 0.24, vx: 0.0, vy: 0.0 };
+let GOAL = { x: 0.78, y: 0.76 };
+let LAST_PLAN = null;
+let LAST_ROLLOUT = null;
+let LAST_ENERGY = null;
+let TRAIL = [];
+
+const arena = document.getElementById("arena");
+const ctx = arena.getContext("2d");
+const pixCanvas = document.getElementById("pixels");
+const pixCtx = pixCanvas.getContext("2d");
+
+async function post(url, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+async function boot() {
+  const info = await (await fetch("/api/info")).json();
+  document.getElementById("header-pill").textContent = `ℝ^${info.latent_dim} · Pixel-Only · Zero Decoder`;
+  document.getElementById("header-meta").textContent =
+    `Trained in ${(info.train_ms / 1000).toFixed(1)}s on M4 Pro MLX · 6-step unrolled VICReg-JEPA`;
+  document.getElementById("st-r2p").textContent = info.probe.r2_pos.toFixed(3);
+  document.getElementById("st-mae").textContent = `MAE ${info.probe.mae_pos.toFixed(3)}`;
+  document.getElementById("st-r2v").textContent = info.probe.r2_vel.toFixed(3);
+  const lastH = info.history[info.history.length - 1];
+  document.getElementById("st-pred").textContent = lastH.pred.toFixed(4);
+  document.getElementById("st-var").textContent = `var ${lastH.var.toFixed(4)}`;
+
+  renderManifold(info.manifold_pca);
+  await stepOnce();
+}
+
+function renderManifold(mp) {
+  document.getElementById("pca-var").textContent = `PC1+PC2 = ${mp.var_pct}% variance`;
+  const svg = document.getElementById("manifold");
+  const W = 560, H = 295, pad = 26;
+  const pts = mp.points;
+  const N = 11;
+  const xs = pts.map(p => p.pc1), ys = pts.map(p => p.pc2);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const sx = x => pad + ((x - minX) / Math.max(maxX - minX, 1e-5)) * (W - 2 * pad);
+  const sy = y => H - pad - ((y - minY) / Math.max(maxY - minY, 1e-5)) * (H - 2 * pad);
+
+  let html = "";
+  // Mesh grid lines connecting adjacent (x, y) cells
+  for (let r = 0; r < N; r++) {
+    for (let c = 0; c < N; c++) {
+      const a = pts[r * N + c];
+      if (c + 1 < N) {
+        const b = pts[r * N + (c + 1)];
+        html += `<line x1="${sx(a.pc1).toFixed(1)}" y1="${sy(a.pc2).toFixed(1)}" x2="${sx(b.pc1).toFixed(1)}" y2="${sy(b.pc2).toFixed(1)}" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="1"/>`;
+      }
+      if (r + 1 < N) {
+        const b = pts[(r + 1) * N + c];
+        html += `<line x1="${sx(a.pc1).toFixed(1)}" y1="${sy(a.pc2).toFixed(1)}" x2="${sx(b.pc1).toFixed(1)}" y2="${sy(b.pc2).toFixed(1)}" stroke="#a78bfa" stroke-opacity="0.35" stroke-width="1"/>`;
+      }
+    }
+  }
+  for (const p of pts) {
+    const hue = Math.round(180 + p.x * 120);
+    const light = Math.round(45 + p.y * 28);
+    html += `<circle cx="${sx(p.pc1).toFixed(1)}" cy="${sy(p.pc2).toFixed(1)}" r="3.2" fill="hsl(${hue}, 82%, ${light}%)"><title>True pos (${p.x}, ${p.y}) → PC=(${p.pc1}, ${p.pc2})</title></circle>`;
+  }
+  svg.innerHTML = html;
+}
+
+function drawPixels(pPrev, pCurr) {
+  if (!pPrev || !pCurr) return;
+  const img = pixCtx.createImageData(32, 32);
+  for (let y = 0; y < 32; y++) {
+    for (let x = 0; x < 32; x++) {
+      const i = (y * 32 + x) * 4;
+      const a = pPrev[y][x], b = pCurr[y][x];
+      img.data[i]     = Math.min(255, Math.round(b * 240 + a * 30));
+      img.data[i + 1] = Math.min(255, Math.round(b * 245 + a * 120));
+      img.data[i + 2] = Math.min(255, Math.round(b * 255 + a * 180));
+      img.data[i + 3] = 255;
+    }
+  }
+  pixCtx.putImageData(img, 0, 0);
+}
+
+async function refreshEnergy(action = [0, 0]) {
+  if (!SHOW_ENERGY) { LAST_ENERGY = null; return; }
+  LAST_ENERGY = await post("/api/energy_map", { prev: PREV, curr: CURR, action });
+}
+
+async function stepOnce() {
+  if (MODE === "mpc") {
+    const res = await post("/api/plan_step", { prev: PREV, curr: CURR, goal: GOAL, horizon: 8 });
+    PREV = res.prev;
+    CURR = res.curr;
+    LAST_PLAN = res.plan;
+    LAST_ROLLOUT = null;
+    TRAIL.push({ x: CURR.x, y: CURR.y });
+    if (TRAIL.length > 45) TRAIL.shift();
+    drawPixels(res.pixels_prev, res.pixels_curr);
+    document.getElementById("st-ms").textContent = res.plan.plan_ms + "ms";
+    await refreshEnergy(res.plan.action);
+    const dist = Math.hypot(CURR.x - GOAL.x, CURR.y - GOAL.y);
+    document.getElementById("telemetry").innerHTML = `
+      <div>Mode: <strong style="color:var(--cyan)">Closed-Loop Latent MPC</strong></div>
+      <div>Ball pos: (${CURR.x.toFixed(3)}, ${CURR.y.toFixed(3)}) · vel: (${CURR.vx.toFixed(3)}, ${CURR.vy.toFixed(3)})</div>
+      <div>Goal pos: (${GOAL.x.toFixed(3)}, ${GOAL.y.toFixed(3)}) · dist: <strong style="color:var(--green)">${dist.toFixed(3)}</strong></div>
+      <div>Chosen action a₀: <strong style="color:var(--amber)">(${res.plan.action[0].toFixed(2)}, ${res.plan.action[1].toFixed(2)})</strong></div>
+      <div>Min Latent Energy ‖ŝ_H - s_goal‖²: <strong style="color:var(--violet)">${res.plan.energy.toFixed(3)}</strong></div>
+      <div style="color:var(--dim);margin-top:4px">Every step: encode 32×32 frame → sample 192 trajectories × 4 CEM iters in ℝ⁶ → execute a₀ → re-encode reality.</div>
+    `;
+  } else {
+    const res = await post("/api/rollout", { prev: PREV, curr: CURR, horizon: 12 });
+    LAST_ROLLOUT = res.rollout;
+    LAST_PLAN = null;
+    drawPixels(res.pixels_prev, res.pixels_curr);
+    await refreshEnergy([0, 0]);
+    const tEnd = LAST_ROLLOUT.true[LAST_ROLLOUT.true.length - 1];
+    const jEnd = LAST_ROLLOUT.jepa[LAST_ROLLOUT.jepa.length - 1];
+    const errEnd = Math.hypot(tEnd.x - jEnd.x, tEnd.y - jEnd.y);
+    document.getElementById("telemetry").innerHTML = `
+      <div>Mode: <strong style="color:var(--violet)">12-Step Open-Loop Wall Bounce</strong></div>
+      <div>Start: (${CURR.x.toFixed(3)}, ${CURR.y.toFixed(3)}) · vel: (${CURR.vx.toFixed(3)}, ${CURR.vy.toFixed(3)})</div>
+      <div>t=12 True: (${tEnd.x.toFixed(3)}, ${tEnd.y.toFixed(3)})</div>
+      <div>t=12 JEPA: (${jEnd.x.toFixed(3)}, ${jEnd.y.toFixed(3)}) · err: <strong style="color:var(--cyan)">${errEnd.toFixed(3)}</strong></div>
+      <div style="color:var(--dim);margin-top:4px">Zero future pixels fed in! Predictor loops P(ŝ_t, 0) → ŝ_{t+1} 12 times purely inside ℝ⁶. Click arena to launch a new bounce direction!</div>
+    `;
+  }
+  drawArena();
+}
+
+function drawArena() {
+  const W = arena.width, H = arena.height;
+  ctx.clearRect(0, 0, W, H);
+  const px = x => x * W;
+  const py = y => y * H;
+
+  // 1. Optional JEPA Energy Landscape Heatmap (low energy = bright cool blue valley, high energy = dark)
+  if (SHOW_ENERGY && LAST_ENERGY) {
+    const g = LAST_ENERGY.grid_n;
+    const flat = LAST_ENERGY.energies.flat();
+    const minE = Math.min(...flat);
+    const maxE = Math.max(minE + 0.5, Math.min(Math.max(...flat), minE + 8.0));
+    const cellW = W / g, cellH = H / g;
+    for (let r = 0; r < g; r++) {
+      for (let c = 0; c < g; c++) {
+        const e = LAST_ENERGY.energies[r][c];
+        const norm = 1.0 - Math.min(1, Math.max(0, (e - minE) / (maxE - minE)));
+        const intensity = Math.pow(norm, 2.2);
+        ctx.fillStyle = `rgba(56, 189, 248, ${(intensity * 0.42).toFixed(3)})`;
+        ctx.fillRect(c * cellW, r * cellH, cellW + 0.6, cellH + 0.6);
+      }
+    }
+  }
+
+  // Subtle grid
+  ctx.strokeStyle = "rgba(35, 45, 66, 0.45)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    ctx.beginPath(); ctx.moveTo((W * i) / 4, 0); ctx.lineTo((W * i) / 4, H); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, (H * i) / 4); ctx.lineTo(W, (H * i) / 4); ctx.stroke();
+  }
+
+  if (MODE === "mpc") {
+    // Goal crosshair
+    ctx.strokeStyle = "#34d399";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(px(GOAL.x), py(GOAL.y), 14, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(px(GOAL.x) - 20, py(GOAL.y)); ctx.lineTo(px(GOAL.x) + 20, py(GOAL.y));
+    ctx.moveTo(px(GOAL.x), py(GOAL.y) - 20); ctx.lineTo(px(GOAL.x), py(GOAL.y) + 20);
+    ctx.stroke();
+
+    // Past trail
+    if (TRAIL.length > 1) {
+      ctx.strokeStyle = "rgba(52, 211, 153, 0.35)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      TRAIL.forEach((p, i) => i === 0 ? ctx.moveTo(px(p.x), py(p.y)) : ctx.lineTo(px(p.x), py(p.y)));
+      ctx.stroke();
+    }
+
+    // Candidate CEM rollouts (faint) + Winning latent rollout (bright cyan)
+    if (LAST_PLAN) {
+      for (const tr of LAST_PLAN.candidate_trajs) {
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.25)";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        tr.forEach((p, i) => i === 0 ? ctx.moveTo(px(p.x), py(p.y)) : ctx.lineTo(px(p.x), py(p.y)));
+        ctx.stroke();
+      }
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 2.6;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      LAST_PLAN.best_traj.forEach((p, i) => i === 0 ? ctx.moveTo(px(p.x), py(p.y)) : ctx.lineTo(px(p.x), py(p.y)));
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Thrust vector a_0
+      const ax = LAST_PLAN.action[0], ay = LAST_PLAN.action[1];
+      ctx.strokeStyle = "#f59e0b";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(px(CURR.x), py(CURR.y));
+      ctx.lineTo(px(CURR.x) + ax * 48, py(CURR.y) + ay * 48);
+      ctx.stroke();
+    }
+  } else if (LAST_ROLLOUT) {
+    // True 12-step physics path (solid emerald)
+    ctx.strokeStyle = "#34d399";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    LAST_ROLLOUT.true.forEach((p, i) => i === 0 ? ctx.moveTo(px(p.x), py(p.y)) : ctx.lineTo(px(p.x), py(p.y)));
+    ctx.stroke();
+    LAST_ROLLOUT.true.forEach((p, i) => {
+      ctx.fillStyle = "#34d399";
+      ctx.beginPath(); ctx.arc(px(p.x), py(p.y), i === 0 ? 5 : 3.2, 0, Math.PI * 2); ctx.fill();
+    });
+
+    // Pure JEPA open-loop latent rollout (dashed cyan)
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 2.6;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    LAST_ROLLOUT.jepa.forEach((p, i) => i === 0 ? ctx.moveTo(px(p.x), py(p.y)) : ctx.lineTo(px(p.x), py(p.y)));
+    ctx.stroke();
+    ctx.setLineDash([]);
+    LAST_ROLLOUT.jepa.forEach(p => {
+      ctx.fillStyle = "#38bdf8";
+      ctx.beginPath(); ctx.arc(px(p.x), py(p.y), 3.2, 0, Math.PI * 2); ctx.fill();
+    });
+  }
+
+  // Ball body
+  ctx.fillStyle = "#e6edf7";
+  ctx.strokeStyle = "#34d399";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.arc(px(CURR.x), py(CURR.y), 0.085 * W * 0.55, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+}
+
+function setPlaying(on) {
+  PLAYING = on;
+  document.getElementById("btn-play").textContent = on ? "⏸ Pause" : "▶ Play";
+  if (PLAY_TIMER) { clearInterval(PLAY_TIMER); PLAY_TIMER = null; }
+  if (on && MODE === "mpc") {
+    PLAY_TIMER = setInterval(() => { stepOnce(); }, 130);
+  }
+}
+
+arena.addEventListener("click", async (e) => {
+  const rect = arena.getBoundingClientRect();
+  const x = Math.min(0.90, Math.max(0.10, (e.clientX - rect.left) / rect.width));
+  const y = Math.min(0.90, Math.max(0.10, (e.clientY - rect.top) / rect.height));
+  if (MODE === "mpc") {
+    GOAL = { x, y };
+    await stepOnce();
+  } else {
+    // Launch ball from current pos toward clicked point to watch a fresh wall bounce!
+    const dx = x - CURR.x, dy = y - CURR.y;
+    const len = Math.max(Math.hypot(dx, dy), 0.01);
+    const vx = (dx / len) * 0.095, vy = (dy / len) * 0.095;
+    PREV = { x: Math.min(0.89, Math.max(0.11, CURR.x - vx)), y: Math.min(0.89, Math.max(0.11, CURR.y - vy)), vx, vy };
+    CURR = { x: CURR.x, y: CURR.y, vx, vy };
+    await stepOnce();
+  }
+});
+
+document.getElementById("mode-mpc").onclick = () => {
+  MODE = "mpc";
+  document.getElementById("mode-mpc").classList.add("active");
+  document.getElementById("mode-bounce").classList.remove("active");
+  document.getElementById("arena-title").textContent = "Latent-Space MPC Arena";
+  document.getElementById("hint-left").textContent = "Click arena → moves Goal (JEPA encodes goal pixel image & minimizes ‖ŝ_H - s_goal‖²).";
+  stepOnce();
+};
+document.getElementById("mode-bounce").onclick = () => {
+  setPlaying(false);
+  MODE = "bounce";
+  document.getElementById("mode-bounce").classList.add("active");
+  document.getElementById("mode-mpc").classList.remove("active");
+  document.getElementById("arena-title").textContent = "12-Step Open-Loop Wall Bounce Test";
+  document.getElementById("hint-left").textContent = "Click anywhere to launch the ball in that direction → compare Solid Green (real physics) vs Dashed Cyan (pure ℝ⁶ rollout).";
+  PREV = { x: 0.72, y: 0.38, vx: 0.085, vy: 0.045 };
+  CURR = { x: 0.805, y: 0.425, vx: 0.085, vy: 0.045 };
+  stepOnce();
+};
+document.getElementById("btn-play").onclick = () => setPlaying(!PLAYING);
+document.getElementById("btn-step").onclick = () => stepOnce();
+document.getElementById("btn-reset").onclick = () => {
+  setPlaying(false);
+  PREV = { x: 0.20, y: 0.22, vx: 0.0, vy: 0.0 };
+  CURR = { x: 0.20, y: 0.22, vx: 0.0, vy: 0.0 };
+  GOAL = { x: 0.80, y: 0.78 };
+  TRAIL = [];
+  stepOnce();
+};
+document.getElementById("chk-energy").onchange = async (e) => {
+  SHOW_ENERGY = e.target.checked;
+  await refreshEnergy(LAST_PLAN ? LAST_PLAN.action : [0, 0]);
+  drawArena();
+};
+
+boot();
+</script>
+</body>
+</html>
