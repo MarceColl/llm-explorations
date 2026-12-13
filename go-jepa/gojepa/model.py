@@ -142,20 +142,38 @@ def _vicreg_spatial(z: mx.array) -> tuple[mx.array, mx.array]:
     return var_loss, cov_loss
 
 
+def _extract_3x3_patches(s_np: np.ndarray) -> np.ndarray:
+    """Extract zero-padded 3x3 spatial patches around every cell.
+    Input:  [N, 5, 5, C] (or [5, 5, C])
+    Output: [N * 25, 9 * C]
+    """
+    if s_np.ndim == 3:
+        s_np = s_np[None, ...]
+    n, h, w, c = s_np.shape
+    pad = np.pad(s_np, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="constant")
+    patches = np.empty((n, h, w, 9, c), dtype=np.float32)
+    idx = 0
+    for dr in range(3):
+        for dc in range(3):
+            patches[:, :, :, idx, :] = pad[:, dr : dr + h, dc : dc + w, :]
+            idx += 1
+    return patches.reshape(n * h * w, 9 * c)
+
+
 @dataclass
 class LinearStoneProbe:
-    """Read-only linear probe mapping each cell's latent s[r,c] in R^32 -> logits over [Empty, Black, White].
-    Fit AFTER JEPA is frozen to visualize what stones JEPA is imagining inside its latent tree!
+    """Read-only 3x3 spatial linear probe mapping each cell's 3x3 latent neighborhood in R^{144} -> [Empty, Black, White].
+    Fit AFTER JEPA is frozen (using only encoded s_0) to visualize what stones JEPA is representing in latent space.
     """
-    W: np.ndarray  # [32, 3]
+    W: np.ndarray  # [9 * LATENT_C, 3]
     b: np.ndarray  # [3]
     val_acc: float
     imagined_acc: float
 
     def decode_board(self, s_np: np.ndarray) -> list[int]:
-        """Decode [5, 5, 32] latent state -> list[25] of {0, 1, -1}."""
-        flat = s_np.reshape(N_CELLS, -1)
-        logits = flat @ self.W + self.b
+        """Decode [5, 5, C] latent state -> list[25] of {0, 1, -1}."""
+        feats = _extract_3x3_patches(s_np)  # [25, 9 * C]
+        logits = feats @ self.W + self.b
         cls = np.argmax(logits, axis=-1)  # 0=Empty, 1=Black, 2=White
         mapping = (0, 1, -1)
         return [mapping[int(c)] for c in cls]
@@ -167,13 +185,13 @@ def fit_stone_probe(
     eval_actions: np.ndarray,
     eval_raw: np.ndarray,
 ) -> LinearStoneProbe:
-    """Fit 1 linear layer on frozen encoder states & test on BOTH encoded boards AND 1-step imagined boards!"""
-    # eval_boards: [M, K+1, 5, 5, 3], eval_raw: [M, K+1, 25]
+    """Fit a 3x3 spatial linear probe on frozen encoder states & test on BOTH encoded boards AND 1-step imagined boards."""
     b0 = eval_boards[:, 0]  # [M, 5, 5, 3]
     r0 = eval_raw[:, 0]     # [M, 25]
     z0 = model.encoder(mx.array(b0))
     mx.eval(z0)
-    Z = np.array(z0.tolist(), dtype=np.float32).reshape(-1, LATENT_C)  # [M*25, 32]
+    Z0_np = np.array(z0.tolist(), dtype=np.float32)  # [M, 5, 5, C]
+    Z = _extract_3x3_patches(Z0_np)                  # [M * 25, 9 * C]
     # Classes: 0=Empty(0), 1=Black(1), 2=White(-1)
     y_raw = r0.reshape(-1)
     Y_cls = np.where(y_raw == 0, 0, np.where(y_raw == 1, 1, 2))
@@ -181,7 +199,8 @@ def fit_stone_probe(
 
     split = int(0.8 * len(Z))
     X_tr = np.concatenate([Z[:split], np.ones((split, 1), dtype=np.float32)], axis=1)
-    reg = 1e-2 * np.eye(X_tr.shape[1], dtype=np.float32)
+    # Regularize proportionally to sample count (~24k rows) so W stays well-conditioned across s1..s4 latent drift
+    reg = 50.0 * np.eye(X_tr.shape[1], dtype=np.float32)
     reg[-1, -1] = 0.0
     Wb = np.linalg.solve(X_tr.T @ X_tr + reg, X_tr.T @ Y_oh[:split])
     W, b = Wb[:-1], Wb[-1]
@@ -194,7 +213,7 @@ def fit_stone_probe(
     ap0 = _action_planes(mx.array(eval_actions[:, 0]), is_black0)
     s1_hat = model.predictor(z0, ap0)
     mx.eval(s1_hat)
-    Z1 = np.array(s1_hat.tolist(), dtype=np.float32).reshape(-1, LATENT_C)
+    Z1 = _extract_3x3_patches(np.array(s1_hat.tolist(), dtype=np.float32))
     y1_raw = eval_raw[:, 1].reshape(-1)
     Y1_cls = np.where(y1_raw == 0, 0, np.where(y1_raw == 1, 1, 2))
     im_pred = np.argmax(Z1 @ W + b, axis=-1)
@@ -204,7 +223,8 @@ def fit_stone_probe(
 
 
 class GoJEPAEngine:
-    def __init__(self, *, n_games: int = 1200, steps: int = 1500, unroll_k: int = 4) -> None:
+    def __init__(self, *, n_games: int = 1200, steps: int = 1500, unroll_k: int = 4, seed: int = 42) -> None:
+        mx.random.seed(seed)
         self.model = GoJEPA(LATENT_C)
         self.probe: LinearStoneProbe | None = None
         self.train_history: list[dict[str, float]] = []
