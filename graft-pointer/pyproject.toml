@@ -5,6 +5,7 @@ description = "Pointer-cited external-memory LLM for local Apple Silicon grounde
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "huggingface-hub>=0.25",
     "safetensors>=0.4",
 ]
 

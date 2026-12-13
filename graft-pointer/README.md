@@ -41,7 +41,7 @@ No vector database, no cloud upload, no re-indexing pipeline — **pull, not pus
 
 ## Quickstart (Apple Silicon / MLX)
 
-Place your trained adapter (e.g. `qwen_pointer_v5_1_5b_adapter.safetensors`) in `./adapters/` or `~/Downloads/` — `graft` auto-discovers the newest adapter automatically (or pass `--adapter <path>`).
+No manual model downloads needed — on first run `graft` automatically downloads the **`v6`** adapter (`124 MB`) from Hugging Face Hub ([`mcoll/graft-pointer-v6-qwen2.5-1.5b`](https://huggingface.co/mcoll/graft-pointer-v6-qwen2.5-1.5b)) alongside `mlx-community/Qwen2.5-1.5B-Instruct-4bit` (`880 MB`). *(Or place a local `.safetensors` in `./adapters/` / `~/Downloads/`, or pass `--adapter <path>`.)*
 
 ### 1. Live cross-document conflict demo
 ```bash

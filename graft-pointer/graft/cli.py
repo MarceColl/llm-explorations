@@ -11,10 +11,17 @@ from graft.chunker import build_chunk_index, load_directory_chunks
 from graft.extract import FieldSpec, format_repl_answer, load_schema
 
 _ADAPTER_GLOB = "qwen_pointer*adapter*.safetensors"
+DEFAULT_HF_REPO = "mcoll/graft-pointer-v6-qwen2.5-1.5b"
+DEFAULT_HF_FILENAME = "qwen_pointer_v6_1_5b_s10_adapter.safetensors"
 
 
-def discover_adapter(explicit: Path | None = None, search_dirs: Sequence[Path] | None = None) -> Path:
-    """Resolve an explicit adapter path, GRAFT_ADAPTER env var, or newest local adapter."""
+def discover_adapter(
+    explicit: Path | None = None,
+    search_dirs: Sequence[Path] | None = None,
+    *,
+    auto_download: bool = True,
+) -> Path:
+    """Resolve an explicit adapter path, GRAFT_ADAPTER env var, newest local file, or HF Hub default."""
     if explicit is not None:
         p = explicit.expanduser()
         if not p.exists():
@@ -33,11 +40,21 @@ def discover_adapter(explicit: Path | None = None, search_dirs: Sequence[Path] |
     for d in dirs:
         if d.is_dir():
             candidates.extend(p for p in d.glob(_ADAPTER_GLOB) if p.is_file())
-    if not candidates:
-        raise FileNotFoundError(
-            "No pointer adapter found in ./adapters, ., or ~/Downloads. Pass --adapter <file.safetensors>."
+    if candidates:
+        return max(candidates, key=lambda p: p.stat().st_mtime)
+
+    if auto_download and search_dirs is None:
+        from huggingface_hub import hf_hub_download
+
+        print(
+            f"Downloading default v6 adapter from https://huggingface.co/{DEFAULT_HF_REPO} ...",
+            file=sys.stderr,
         )
-    return max(candidates, key=lambda p: p.stat().st_mtime)
+        return Path(hf_hub_download(repo_id=DEFAULT_HF_REPO, filename=DEFAULT_HF_FILENAME))
+
+    raise FileNotFoundError(
+        "No pointer adapter found in ./adapters, ., or ~/Downloads. Pass --adapter <file.safetensors>."
+    )
 
 
 def _load_mlx_stack(
