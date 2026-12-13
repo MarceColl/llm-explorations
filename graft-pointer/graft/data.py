@@ -8,7 +8,6 @@ import torch
 
 from graft.chunker import Chunk, build_chunk_index, chunk_file, chunk_sentences, retrieve_chunks
 from graft.model import GraftConfig, format_prompt
-from world import Cite, make_world, sample_episode
 
 ABSTAIN_TEXT = " Not found in the provided files."
 
@@ -616,6 +615,8 @@ def load_synthetic_examples(
     seed: int = 42,
 ) -> list[GroundedExample]:
     """Fast zero-download synthetic grounded examples for local smoke testing."""
+    from toy_pointer.world import Cite, make_world, sample_episode
+
     rng = random.Random(seed)
     examples: list[GroundedExample] = []
     worlds = [make_world(rng, n_files=40, split=split) for _ in range(8)]
