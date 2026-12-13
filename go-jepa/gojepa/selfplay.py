@@ -119,7 +119,7 @@ def run_batched_latent_mcts(
     pass_act = sz * sz
     action_lut = get_action_lut(sz)
     top_k = 8 if sz <= 5 else 10
-    min_pass_move = 8 if sz <= 5 else 28
+    min_pass_move = 8 if sz <= 5 else 52
     min_eye_move = 10 if sz <= 5 else 24
     alpha = dirichlet_alpha if dirichlet_alpha is not None else (0.5 if sz <= 5 else 0.25)
 
@@ -266,6 +266,8 @@ def generate_selfplay_windows(
     temp_moves: int | None = None,
     max_moves: int | None = None,
     max_windows_per_game: int | None = None,
+    league_models: list[GoJEPA] | None = None,
+    league_frac: float = 0.25,
     seed: int = 100,
 ) -> tuple[
     np.ndarray,
@@ -278,7 +280,10 @@ def generate_selfplay_windows(
     np.ndarray,
     dict[str, Any],
 ]:
-    """Generate clean self-play games purely via batched Latent-Space MCTS."""
+    """Generate clean self-play games purely via batched Latent-Space MCTS.
+    When `league_models` is non-empty, `league_frac` (default 25%) of games play the current
+    model against historical checkpoints (half Black, half White) to prevent cyclic forgetting.
+    """
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
 
@@ -289,6 +294,7 @@ def generate_selfplay_windows(
     t_moves = temp_moves if temp_moves is not None else (6 if board_size <= 5 else 10)
     m_moves = max_moves if max_moves is not None else (36 if board_size <= 5 else 92)
     max_wpg = max_windows_per_game if max_windows_per_game is not None else (40 if board_size <= 5 else 24)
+    min_auto_pass = 12 if board_size <= 5 else 45
 
     win_boards: list[np.ndarray] = []
     win_actions: list[np.ndarray] = []
@@ -302,6 +308,7 @@ def generate_selfplay_windows(
     black_wins = 0
     total_len = 0
     completed = 0
+    league_games_played = 0
 
     pass_one_hot = np.zeros((n_actions,), dtype=np.float32)
     pass_one_hot[pass_act] = 1.0
@@ -316,33 +323,54 @@ def generate_selfplay_windows(
         ep_pols: list[list[np.ndarray]] = [[] for _ in range(cur_b)]
         active = list(range(cur_b))
 
+        # Assign per-game opponent: None = mirror self-play, else (league_model_idx, current_color)
+        game_opp: list[tuple[int, int] | None] = [None] * cur_b
+        if league_models and league_frac > 0.0:
+            n_league = int(round(cur_b * league_frac))
+            for i in range(n_league):
+                lm_idx = int(rng.integers(0, len(league_models)))
+                cur_color = BLACK if (i % 2 == 0) else -BLACK
+                game_opp[i] = (lm_idx, cur_color)
+            league_games_played += n_league
+
         while active:
             auto_pass_idx: list[int] = []
-            search_idx: list[int] = []
+            # Group active search games by which model is to play (id -> (model, [game_indices]))
+            model_groups: dict[int, tuple[GoJEPA, list[int]]] = {}
+
             for g_i in active:
                 st = states[g_i]
-                if st.passes >= 1:
+                if st.passes >= 1 and st.move_count >= min_auto_pass:
                     _, _, diff = score_chinese(st)
                     ahead = (diff > 0) if st.to_play == BLACK else (diff < 0)
                     if ahead:
                         auto_pass_idx.append(g_i)
                         continue
-                search_idx.append(g_i)
+                opp_info = game_opp[g_i]
+                if opp_info is not None and st.to_play != opp_info[1]:
+                    assert league_models is not None
+                    mdl = league_models[opp_info[0]]
+                else:
+                    mdl = model
+                mid = id(mdl)
+                if mid not in model_groups:
+                    model_groups[mid] = (mdl, [])
+                model_groups[mid][1].append(g_i)
 
             chosen_map: dict[int, tuple[int, np.ndarray]] = {}
             for g_i in auto_pass_idx:
                 chosen_map[g_i] = (pass_act, pass_one_hot)
 
-            if search_idx:
+            for mdl, idxs in model_groups.values():
                 mcts_res = run_batched_latent_mcts(
-                    model,
-                    [states[i] for i in search_idx],
+                    mdl,
+                    [states[i] for i in idxs],
                     n_sims=n_sims,
                     dirichlet_eps=0.25,
                     avoid_self_eyes=True,
                     rng=rng,
                 )
-                for j, g_i in enumerate(search_idx):
+                for j, g_i in enumerate(idxs):
                     probs, _ = mcts_res[j]
                     st = states[g_i]
                     if st.move_count < t_moves:
@@ -405,6 +433,7 @@ def generate_selfplay_windows(
     elapsed = time.perf_counter() - t0
     stats = {
         "n_games": completed,
+        "league_games": league_games_played,
         "n_windows": len(win_boards),
         "elapsed_s": round(elapsed, 2),
         "games_per_s": round(completed / max(elapsed, 1e-3), 1),

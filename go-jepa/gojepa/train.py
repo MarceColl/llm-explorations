@@ -59,10 +59,12 @@ def main() -> None:
 
     while eng.generation < args.gens:
         next_gen = eng.generation + 1
-        # Smooth LR schedule across long runs
         prog = next_gen / max(args.gens, 1)
-        lr = 9.0e-4 if prog <= 0.35 else (5.5e-4 if prog <= 0.70 else 3.0e-4)
-        do_arena = (next_gen == 1) or (next_gen % args.arena_every == 0) or (next_gen == args.gens)
+        lr = 8.0e-4 if prog <= 0.35 else (5.0e-4 if prog <= 0.70 else 2.8e-4)
+        # If previous gen triggered a rollback, dampen LR by 0.6x for one step
+        if eng.selfplay_history and eng.selfplay_history[-1].get("gate_status") == "ROLLBACK":
+            lr *= 0.6
+        do_gen0 = (next_gen % args.arena_every == 0) or (next_gen == args.gens)
 
         rec = eng.run_selfplay_generation(
             n_games=args.games_per_gen,
@@ -72,24 +74,29 @@ def main() -> None:
             lr=lr,
             max_buffer_gens=6,
             eval_games=16,
-            run_arena=do_arena,
+            league_frac=0.25,
+            promote_threshold=0.55,
+            rollback_threshold=0.375,
+            run_gen0_arena=do_gen0,
         )
-        arena_str = (
+        g0_str = (
             f" | vs Gen0: {rec['vs_gen0_wins']}/{rec['vs_gen0_games']} ({rec['vs_gen0_win_rate']*100:.0f}%)"
             if rec["vs_gen0_wins"] is not None
             else ""
         )
         print(
-            f"Gen {rec['gen']:3d}/{args.gens}: sp={rec['selfplay_games']}g/{rec['selfplay_s']}s "
+            f"Gen {rec['gen']:3d}/{args.gens} [{rec['gate_status']:8s} champ=G{rec['champion_gen']:2d}]: "
+            f"sp={rec['selfplay_games']}g({rec['league_games']}lg)/{rec['selfplay_s']}s "
             f"({rec['games_per_s']} g/s, avg {rec['avg_moves']}m, B={rec['black_win_rate']*100:.0f}%) "
             f"| tr={rec['train_s']}s (dyn={rec['dyn_loss']}, val={rec['val_loss']}, own={rec['own_loss']}) "
-            f"| probe={rec['probe_val_acc']:.3f}/{rec['probe_imagined_acc']:.3f}{arena_str}",
+            f"| probe={rec['probe_val_acc']:.3f}/{rec['probe_imagined_acc']:.3f} "
+            f"| vs G{rec['prev_champion_gen']}: {rec['vs_champ_wins']}/{rec['vs_champ_games']} ({rec['vs_champ_win_rate']*100:.0f}%){g0_str}",
             flush=True,
         )
 
-    if eng._gen0_model is not None and eng.generation > 0:
+    if eng._gen0_model is not None and eng._champion_model is not None and eng.generation > 0:
         final_arena = evaluate_match_batched(
-            eng.model,
+            eng._champion_model,
             eng._gen0_model,
             board_size=args.board_size,
             n_games=24,
@@ -97,7 +104,7 @@ def main() -> None:
             seed=2026,
         )
         print(
-            f"\nFINAL 24-GAME ARENA ({args.board_size}x{args.board_size} Gen {eng.generation} vs Gen 0): "
+            f"\nFINAL 24-GAME ARENA ({args.board_size}x{args.board_size} Champion Gen {eng.champion_gen} vs Gen 0): "
             f"{final_arena['wins']}/{final_arena['games']} ({final_arena['win_rate']*100:.1f}%) "
             f"[B: {final_arena['wins_as_black']}/12, W: {final_arena['wins_as_white']}/12]",
             flush=True,

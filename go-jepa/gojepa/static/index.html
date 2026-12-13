@@ -453,21 +453,22 @@
           <button id="btn-selfplay" class="primary" style="text-transform:none;letter-spacing:0;">+ Run Self-Play Gen</button>
         </h2>
         <div id="sp-status" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          Batched 64-game Latent MCTS self-play → 8× dihedral symmetry → soft MCTS policy distillation + ownership/score/legality + 4-step latent MSE.
+          75% mirror + 25% historical league self-play → 8× dihedral symmetry → Champion Gating (promote ≥55%, rollback &lt;37.5%).
         </div>
         <div class="sp-table-wrap">
           <table class="cand-table" style="margin-bottom:0;">
             <thead>
               <tr>
                 <th>Gen</th>
+                <th>Gate</th>
                 <th>Self-Play</th>
                 <th>Dyn / Val / Own</th>
                 <th>Probe (s₀ / ŝ₁)</th>
-                <th>vs Gen 0 Arena</th>
+                <th>vs Champ / Gen 0</th>
               </tr>
             </thead>
             <tbody id="sp-tbody">
-              <tr><td colspan="5" style="color:var(--muted);padding:10px 8px;">Waiting for self-play generations…</td></tr>
+              <tr><td colspan="6" style="color:var(--muted);padding:10px 8px;">Waiting for self-play generations…</td></tr>
             </tbody>
           </table>
         </div>
@@ -882,7 +883,8 @@ function renderInfo(info) {
   document.getElementById('white-area-label').textContent = `White Area (+${komi})`;
   document.getElementById('latent-code-label').textContent = `s_0 → s_1 → s_2 → s_3 → s_4 ∈ ℝ^{${info.latent_shape.join('×')}}`;
 
-  const genLabel = info.generation > 0 ? `Gen ${info.generation} (Self-Play)` : 'Gen 0 (Bootstrap)';
+  const champGen = info.champion_gen !== undefined ? info.champion_gen : info.generation;
+  const genLabel = info.generation > 0 ? `Champion Gen ${champGen} (Iter ${info.generation})` : 'Gen 0 (Bootstrap)';
   document.getElementById('model-pills').innerHTML = `
     <span class="pill" style="border-color:var(--accent);color:var(--accent);"><strong>${genLabel}</strong></span>
     <span class="pill">Params: <strong>${info.param_count.toLocaleString()}</strong></span>
@@ -893,22 +895,30 @@ function renderInfo(info) {
   const hist = (info.selfplay_history || []).slice().reverse(); // Newest generation on top
   const tbody = document.getElementById('sp-tbody');
   if (!hist.length) {
-    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--muted);padding:10px 8px;">No self-play generations yet (Gen 0). Click <strong>+ Run Self-Play Gen</strong> or run <code>go-jepa-train</code>.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--muted);padding:10px 8px;">No self-play generations yet (Gen 0). Click <strong>+ Run Self-Play Gen</strong> or run <code>go-jepa-train</code>.</td></tr>`;
     return;
   }
   tbody.innerHTML = hist.map(r => {
+    const st = r.gate_status || 'PROMOTED';
+    const stColor = st === 'PROMOTED' ? 'var(--emerald)' : (st === 'ROLLBACK' ? 'var(--rose)' : 'var(--amber)');
     let arenaHtml = `<span style="color:var(--muted);">—</span>`;
-    if (r.vs_gen0_wins !== null && r.vs_gen0_wins !== undefined) {
+    if (r.vs_champ_wins !== null && r.vs_champ_wins !== undefined) {
+      const wr = (r.vs_champ_win_rate * 100).toFixed(0);
+      arenaHtml = `<strong>${r.vs_champ_wins}/${r.vs_champ_games}</strong> (${wr}%) vs G${r.prev_champion_gen ?? 0}`;
+      if (r.vs_gen0_wins !== null && r.vs_gen0_wins !== undefined) {
+        arenaHtml += ` · <span style="color:var(--accent)">${r.vs_gen0_wins}/${r.vs_gen0_games} vs G0</span>`;
+      }
+    } else if (r.vs_gen0_wins !== null && r.vs_gen0_wins !== undefined) {
       const wr = (r.vs_gen0_win_rate * 100).toFixed(0);
-      const barW = Math.max(4, Math.round(r.vs_gen0_win_rate * 64));
-      const col = r.vs_gen0_win_rate >= 0.7 ? 'var(--emerald)' : (r.vs_gen0_win_rate >= 0.5 ? 'var(--accent)' : 'var(--amber)');
-      arenaHtml = `<span class="visit-bar" style="width:${barW}px;background:${col};"></span><strong>${r.vs_gen0_wins}/${r.vs_gen0_games} (${wr}%)</strong>`;
+      arenaHtml = `<strong>${r.vs_gen0_wins}/${r.vs_gen0_games} (${wr}%)</strong> vs G0`;
     }
     const ownStr = r.own_loss !== undefined ? ` / ${r.own_loss}` : '';
+    const bPct = r.black_win_rate !== undefined ? ` · B:${Math.round(r.black_win_rate * 100)}%` : '';
     return `
       <tr>
         <td><strong>Gen ${r.gen}</strong></td>
-        <td>${r.selfplay_games}g · ${r.games_per_s} g/s · ${r.avg_moves}m</td>
+        <td><span style="color:${stColor};font-weight:650;font-size:11px;">${st}</span></td>
+        <td>${r.selfplay_games}g · ${r.avg_moves}m${bPct}</td>
         <td>${r.dyn_loss} / ${r.val_loss}${ownStr}</td>
         <td>${(r.probe_val_acc * 100).toFixed(1)}% / ${(r.probe_imagined_acc * 100).toFixed(1)}%</td>
         <td>${arenaHtml}</td>

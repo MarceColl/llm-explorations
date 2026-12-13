@@ -20,9 +20,7 @@ KOMI = 2.5
 def default_komi(board_size: int) -> float:
     if board_size == 5:
         return 2.5
-    if board_size == 7:
-        return 5.5
-    return 6.5  # Standard Chinese/Tromp-Taylor komi for 9x9+
+    return 5.5  # Balanced komi for 7x7 and 9x9 self-play (avoids White coasting on komi)
 
 
 def default_max_moves(board_size: int) -> int:

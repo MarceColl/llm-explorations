@@ -316,6 +316,7 @@ class GoJEPAEngine:
         self.train_history: list[dict[str, float]] = []
         self.selfplay_history: list[dict[str, Any]] = []
         self.generation = 0
+        self.champion_gen = 0
         self.train_ms = 0.0
         self.n_windows = 0
         self.param_count = int(sum(p.size for _, p in mxu.tree_flatten(self.model.parameters())))
@@ -333,6 +334,8 @@ class GoJEPAEngine:
         )
         self._eval_data = (ev_b, ev_a, ev_raw)
         self._gen0_model: GoJEPA | None = None
+        self._champion_model: GoJEPA | None = None
+        self._league_models: list[GoJEPA] = []
 
         # Sliding self-play replay buffer
         self._buf_b: list[np.ndarray] = []
@@ -356,19 +359,42 @@ class GoJEPAEngine:
                     steps=selfplay_steps,
                 )
 
+    def _clone_model(self, src: GoJEPA) -> GoJEPA:
+        dst = GoJEPA(self.board_size)
+        flat = [(k, mx.array(v)) for k, v in mxu.tree_flatten(src.parameters())]
+        dst.load_weights(flat)
+        mx.eval(dst.parameters())
+        return dst
+
+    def _copy_weights(self, src: GoJEPA, dst: GoJEPA) -> None:
+        flat = [(k, mx.array(v)) for k, v in mxu.tree_flatten(src.parameters())]
+        dst.load_weights(flat)
+        mx.eval(dst.parameters())
+
     def _snapshot_gen0(self) -> None:
-        gen0 = GoJEPA(self.board_size)
-        flat = [(k, mx.array(v)) for k, v in mxu.tree_flatten(self.model.parameters())]
-        gen0.load_weights(flat)
-        mx.eval(gen0.parameters())
-        self._gen0_model = gen0
+        self._gen0_model = self._clone_model(self.model)
+        self._champion_model = self._clone_model(self.model)
+        self.champion_gen = 0
+        self._league_models = [self._gen0_model]
+
+    def _add_to_league(self, mdl: GoJEPA, max_league: int = 6) -> None:
+        snap = self._clone_model(mdl)
+        if not self._league_models and self._gen0_model is not None:
+            self._league_models.append(self._gen0_model)
+        self._league_models.append(snap)
+        # Always keep Gen 0 at index 0 + most recent (max_league - 1) champions
+        if len(self._league_models) > max_league:
+            self._league_models.pop(1)
 
     def maybe_reload_checkpoint(self) -> bool:
-        """Hot-reload checkpoint if an external trainer updated it on disk."""
+        """Hot-reload checkpoint if an external trainer updated weights or metadata on disk."""
         if not self.checkpoint_path or not self.checkpoint_path.exists():
             return False
-        mtime = self.checkpoint_path.stat().st_mtime
-        if mtime > self._ckpt_mtime + 1e-3:
+        meta_path = self.checkpoint_path.with_suffix(".json")
+        m_w = self.checkpoint_path.stat().st_mtime
+        m_m = meta_path.stat().st_mtime if meta_path.exists() else 0.0
+        latest = max(m_w, m_m)
+        if latest > self._ckpt_mtime + 1e-3:
             self.load_checkpoint(self.checkpoint_path)
             return True
         return False
@@ -499,12 +525,19 @@ class GoJEPAEngine:
         lr: float = 8.0e-4,
         max_buffer_gens: int = 6,
         eval_games: int = 16,
-        run_arena: bool = True,
+        league_frac: float = 0.25,
+        promote_threshold: float = 0.55,
+        rollback_threshold: float = 0.375,
+        run_gen0_arena: bool = False,
     ) -> dict[str, Any]:
-        """Run one MuZero-style Latent Self-Play generation with ownership + score + legality heads."""
+        """Run one gated MuZero-style Latent Self-Play generation:
+        - 75% mirror self-play + 25% historical league opponents (prevents cyclic forgetting)
+        - Champion gating: promote challenger -> champion if vs_champ >= 55%
+        - Automatic rollback: revert challenger -> champion if vs_champ < 37.5%
+        """
         from gojepa.selfplay import augment_dihedral_batch, evaluate_match_batched, generate_selfplay_windows
 
-        if self._gen0_model is None:
+        if self._gen0_model is None or self._champion_model is None:
             self._snapshot_gen0()
 
         sz = self.board_size
@@ -512,7 +545,7 @@ class GoJEPAEngine:
         gen_num = self.generation + 1
         t0 = time.perf_counter()
 
-        # 1. Batched Latent MCTS Self-Play
+        # 1. Batched Latent MCTS Self-Play (75% mirror + 25% historical league opponents)
         sp_b, sp_a, sp_p, sp_v, sp_sc, sp_own, sp_leg, _, sp_stats = generate_selfplay_windows(
             self.model,
             board_size=sz,
@@ -520,6 +553,8 @@ class GoJEPAEngine:
             batch_size=batch_size_games,
             n_sims=n_sims,
             unroll_k=self.unroll_k,
+            league_models=self._league_models,
+            league_frac=league_frac,
             seed=2000 + gen_num * 97,
         )
 
@@ -627,25 +662,57 @@ class GoJEPAEngine:
         self.generation = gen_num
         self.n_windows = len(buf_b)
 
-        # 4. Refit read-only 3x3 probe
-        ev_b, ev_a, ev_raw = self._eval_data
-        self.probe = fit_stone_probe(self.model, ev_b, ev_a, ev_raw)
+        # 4. Champion Gating Arena: challenger (self.model) vs frozen champion (self._champion_model)
+        assert self._champion_model is not None
+        champ_arena = evaluate_match_batched(
+            self.model,
+            self._champion_model,
+            board_size=sz,
+            n_games=eval_games,
+            n_sims=n_sims,
+            seed=900 + gen_num * 13,
+        )
+        wr_champ = float(champ_arena["win_rate"])
+        prev_champ_gen = self.champion_gen
 
-        # 5. Optional head-to-head arena vs Gen 0
-        arena: dict[str, Any] | None = None
-        if run_arena and self._gen0_model is not None:
-            arena = evaluate_match_batched(
-                self.model,
+        if wr_champ >= promote_threshold:
+            gate_status = "PROMOTED"
+            self._copy_weights(self.model, self._champion_model)
+            self.champion_gen = gen_num
+            self._add_to_league(self._champion_model)
+            save_w = True
+        elif wr_champ < rollback_threshold:
+            gate_status = "ROLLBACK"
+            # Revert challenger back to proven champion so a bad spike never poisons future self-play
+            self._copy_weights(self._champion_model, self.model)
+            save_w = False
+        else:
+            gate_status = "HOLD"
+            save_w = False
+
+        # 5. Refit read-only 3x3 probe on the active model (champion if promoted/rolled back, else challenger)
+        ev_b, ev_a, ev_raw = self._eval_data
+        self.probe = fit_stone_probe(self._champion_model, ev_b, ev_a, ev_raw)
+
+        # 6. Optional milestone arena: Champion vs Gen 0
+        gen0_arena: dict[str, Any] | None = None
+        if run_gen0_arena and self._gen0_model is not None:
+            gen0_arena = evaluate_match_batched(
+                self._champion_model,
                 self._gen0_model,
                 board_size=sz,
                 n_games=eval_games,
                 n_sims=n_sims,
-                seed=900 + gen_num * 13,
+                seed=1900 + gen_num * 17,
             )
 
         record = {
             "gen": gen_num,
+            "gate_status": gate_status,
+            "champion_gen": self.champion_gen,
+            "prev_champion_gen": prev_champ_gen,
             "selfplay_games": sp_stats["n_games"],
+            "league_games": sp_stats.get("league_games", 0),
             "selfplay_s": sp_stats["elapsed_s"],
             "games_per_s": sp_stats["games_per_s"],
             "black_win_rate": sp_stats["black_win_rate"],
@@ -659,22 +726,23 @@ class GoJEPAEngine:
             "pol_loss": round(last_losses[3], 4),
             "probe_val_acc": self.probe.val_acc,
             "probe_imagined_acc": self.probe.imagined_acc,
-            "vs_gen0_wins": arena["wins"] if arena else None,
-            "vs_gen0_games": arena["games"] if arena else None,
-            "vs_gen0_win_rate": arena["win_rate"] if arena else None,
+            "vs_champ_wins": champ_arena["wins"],
+            "vs_champ_games": champ_arena["games"],
+            "vs_champ_win_rate": champ_arena["win_rate"],
+            "vs_gen0_wins": gen0_arena["wins"] if gen0_arena else None,
+            "vs_gen0_games": gen0_arena["games"] if gen0_arena else None,
+            "vs_gen0_win_rate": gen0_arena["win_rate"] if gen0_arena else None,
         }
         self.selfplay_history.append(record)
         if self.checkpoint_path:
-            self.save_checkpoint(self.checkpoint_path)
+            self.save_checkpoint(self.checkpoint_path, save_weights=save_w)
         return record
 
-    def save_checkpoint(self, path: str | Path) -> None:
+    def save_checkpoint(self, path: str | Path, *, save_weights: bool = True) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        # Atomic save (tmp -> replace) so live web server can hot-reload safely during training
-        tmp_w = p.with_name(p.stem + ".tmp.safetensors")
-        weights = {k: v for k, v in mxu.tree_flatten(self.model.parameters())}
-        mx.save_safetensors(str(tmp_w), weights)
+        # Always persist the proven CHAMPION weights to the live checkpoint file (never a regressed challenger!)
+        export_model = self._champion_model if self._champion_model is not None else self.model
 
         meta_path = p.with_suffix(".json")
         tmp_m = p.with_name(p.stem + ".tmp.json")
@@ -683,15 +751,21 @@ class GoJEPAEngine:
             "latent_c": self.model.latent_c,
             "hidden_c": self.model.hidden_c,
             "generation": self.generation,
+            "champion_gen": self.champion_gen,
             "train_ms": self.train_ms,
             "n_windows": self.n_windows,
             "train_history": self.train_history,
             "selfplay_history": self.selfplay_history,
         }
         tmp_m.write_text(json.dumps(meta, indent=2))
+
+        if save_weights or not p.exists():
+            tmp_w = p.with_name(p.stem + ".tmp.safetensors")
+            weights = {k: v for k, v in mxu.tree_flatten(export_model.parameters())}
+            mx.save_safetensors(str(tmp_w), weights)
+            os.replace(tmp_w, p)
         os.replace(tmp_m, meta_path)
-        os.replace(tmp_w, p)
-        self._ckpt_mtime = p.stat().st_mtime
+        self._ckpt_mtime = max(p.stat().st_mtime, meta_path.stat().st_mtime)
 
         if self._gen0_model is not None:
             g0_path = p.with_name(p.stem + "_gen0.safetensors")
@@ -703,15 +777,17 @@ class GoJEPAEngine:
         loaded = mx.load(str(p))
         self.model.load_weights(list(loaded.items()))
         mx.eval(self.model.parameters())
-        self._ckpt_mtime = p.stat().st_mtime
         meta_path = p.with_suffix(".json")
         if meta_path.exists():
             meta = json.loads(meta_path.read_text())
             self.generation = int(meta.get("generation", 0))
+            self.champion_gen = int(meta.get("champion_gen", self.generation))
             self.train_ms = float(meta.get("train_ms", 0.0))
             self.n_windows = int(meta.get("n_windows", 0))
             self.train_history = meta.get("train_history", [])
             self.selfplay_history = meta.get("selfplay_history", [])
+        self._ckpt_mtime = max(p.stat().st_mtime, meta_path.stat().st_mtime if meta_path.exists() else 0.0)
+        self._champion_model = self._clone_model(self.model)
         g0_path = p.with_name(p.stem + "_gen0.safetensors")
         if g0_path.exists():
             gen0 = GoJEPA(self.board_size)
@@ -719,6 +795,9 @@ class GoJEPAEngine:
             mx.eval(gen0.parameters())
             self._gen0_model = gen0
         else:
-            self._snapshot_gen0()
+            self._gen0_model = self._clone_model(self.model)
+        self._league_models = [self._gen0_model]
+        if self.champion_gen > 0:
+            self._league_models.append(self._clone_model(self._champion_model))
         ev_b, ev_a, ev_raw = self._eval_data
         self.probe = fit_stone_probe(self.model, ev_b, ev_a, ev_raw)

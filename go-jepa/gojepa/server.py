@@ -69,6 +69,7 @@ def _info_payload(engine: GoJEPAEngine) -> dict[str, Any]:
         "param_count": engine.param_count,
         "latent_shape": [sz, sz, engine.model.latent_c],
         "generation": engine.generation,
+        "champion_gen": engine.champion_gen,
         "train_ms": round(engine.train_ms, 1),
         "n_windows": engine.n_windows,
         "probe_val_acc": engine.probe.val_acc,
