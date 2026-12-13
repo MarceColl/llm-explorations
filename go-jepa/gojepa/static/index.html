@@ -1,0 +1,891 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Go-JEPA — Spatial World Model + Latent MCTS</title>
+<style>
+  :root {
+    --bg: #0c0e13;
+    --panel: #141821;
+    --panel-2: #1a202c;
+    --border: #262f40;
+    --text: #e6ecf5;
+    --muted: #8b98b0;
+    --accent: #38bdf8;
+    --emerald: #34d399;
+    --amber: #fbbf24;
+    --rose: #fb7185;
+    --board-bg: #c89b5d;
+    --board-bg-2: #b88749;
+    --board-line: #3b2912;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    line-height: 1.4;
+  }
+  .wrap {
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 18px 20px 32px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 14px;
+    margin-bottom: 18px;
+  }
+  .title-block h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+  }
+  .title-block p {
+    margin: 3px 0 0;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .pill {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 4px 10px;
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+
+  .grid {
+    display: grid;
+    grid-template-columns: 440px 1fr;
+    gap: 20px;
+    align-items: start;
+  }
+  @media (max-width: 960px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+  }
+  .card h2 {
+    margin: 0 0 10px;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .status-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+  }
+  .turn-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+  }
+  .stone-dot {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    display: inline-block;
+    border: 1px solid rgba(255,255,255,0.25);
+  }
+  .stone-dot.black { background: radial-gradient(circle at 35% 35%, #444, #09090b); }
+  .stone-dot.white { background: radial-gradient(circle at 35% 35%, #fff, #cbd5e1); }
+
+  .board-wrap {
+    display: flex;
+    justify-content: center;
+    margin: 8px 0 14px;
+  }
+  svg#board {
+    width: 380px;
+    height: 380px;
+    border-radius: 10px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255,255,255,0.12);
+    user-select: none;
+    touch-action: manipulation;
+  }
+  .cell-hit { cursor: pointer; }
+  .cell-hit:hover .hover-ghost { opacity: 0.42; }
+  .hover-ghost { opacity: 0; transition: opacity 0.1s; pointer-events: none; }
+
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  button {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 11px;
+    font-size: 12.5px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover:not(:disabled) { background: #242d3e; border-color: #3d4b66; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary {
+    background: #0284c7;
+    border-color: #38bdf8;
+    color: #fff;
+  }
+  button.primary:hover:not(:disabled) { background: #0369a1; }
+  button.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .slider-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--muted);
+    margin-top: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .slider-row input[type=range] { flex: 1; accent-color: var(--accent); }
+
+  .score-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-top: 10px;
+  }
+  .metric {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    text-align: center;
+  }
+  .metric .k { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .metric .v { font-size: 15px; font-weight: 650; margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  .eval-bar-wrap {
+    margin-bottom: 14px;
+  }
+  .eval-labels {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    margin-bottom: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .eval-bar {
+    height: 12px;
+    background: #e2e8f0;
+    border-radius: 999px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .eval-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #111827, #334155);
+    transition: width 0.25s ease;
+  }
+
+  .cand-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    margin-bottom: 14px;
+    font-variant-numeric: tabular-nums;
+  }
+  .cand-table th {
+    text-align: left;
+    color: var(--muted);
+    font-weight: 500;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    font-size: 11.5px;
+    text-transform: uppercase;
+  }
+  .cand-table td {
+    padding: 7px 8px;
+    border-bottom: 1px solid rgba(38,47,64,0.6);
+  }
+  .cand-row { cursor: pointer; transition: background 0.1s; }
+  .cand-row:hover { background: rgba(56, 189, 248, 0.08); }
+  .cand-row.selected { background: rgba(56, 189, 248, 0.16); }
+
+  .visit-bar {
+    display: inline-block;
+    height: 7px;
+    background: var(--accent);
+    border-radius: 4px;
+    vertical-align: middle;
+    margin-right: 6px;
+  }
+
+  .pv-section-title {
+    font-size: 12px;
+    color: var(--muted);
+    margin: 4px 0 10px;
+  }
+  .pv-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    align-items: flex-start;
+  }
+  .pv-step {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px;
+    width: 124px;
+    text-align: center;
+  }
+  .pv-step.root-step {
+    border-color: rgba(56, 189, 248, 0.45);
+  }
+  .pv-step .pv-head {
+    font-size: 11.5px;
+    font-weight: 600;
+    margin-bottom: 4px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .pv-step .pv-sub {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .pv-arrow {
+    align-self: center;
+    color: var(--muted);
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .notice {
+    margin-top: 12px;
+    padding: 10px 12px;
+    background: rgba(56, 189, 248, 0.07);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 8px;
+    font-size: 12px;
+    color: #cbd5e1;
+  }
+  .notice code {
+    color: var(--accent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+  }
+  .err-toast {
+    color: var(--rose);
+    font-size: 12px;
+    min-height: 18px;
+    margin-bottom: 6px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="title-block">
+      <h1>Go-JEPA — Spatial World Model + Latent MCTS</h1>
+      <p>5×5 Go played by a pure latent tree search: encodes the real board once, then rolls out <code>Predictor(s, move)</code> with zero Go rules inside MCTS.</p>
+    </div>
+    <div class="pills" id="model-pills">
+      <span class="pill">Loading model info…</span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- LEFT: Playable 5x5 Go Board -->
+    <div class="card">
+      <h2>
+        <span>5×5 Go Board (Komi 2.5)</span>
+        <span id="move-counter">Move 0</span>
+      </h2>
+
+      <div class="status-bar">
+        <div class="turn-badge" id="turn-badge">
+          <span class="stone-dot black"></span>
+          <span>Black to play (You)</span>
+        </div>
+        <span id="search-badge" style="font-size:12px;color:var(--muted);">Idle</span>
+      </div>
+
+      <div class="err-toast" id="err-toast"></div>
+
+      <div class="board-wrap">
+        <svg id="board" viewBox="0 0 380 380"></svg>
+      </div>
+
+      <div class="controls">
+        <button id="btn-pass">Pass</button>
+        <button id="btn-ai-step" class="primary">Let JEPA Play</button>
+        <button id="btn-analyze">Analyze (Peek)</button>
+        <button id="btn-autoplay">Auto-Play JEPA vs JEPA</button>
+        <button id="btn-undo">Undo</button>
+        <button id="btn-reset">New Game</button>
+      </div>
+
+      <div class="controls">
+        <span style="font-size:12px;color:var(--muted);align-self:center;">Overlay:</span>
+        <button class="ov-btn active" data-ov="visits">MCTS Visits</button>
+        <button class="ov-btn" data-ov="priors">Policy Prior</button>
+        <button class="ov-btn" data-ov="off">Off</button>
+        <span style="font-size:12px;color:var(--muted);align-self:center;margin-left:auto;">Presets:</span>
+        <button id="btn-puzzle-cap">2-Stone Capture</button>
+        <button id="btn-puzzle-fight">Center Fight</button>
+      </div>
+
+      <div class="slider-row">
+        <span>Latent MCTS Sims: <strong id="sims-label" style="color:var(--text);">120</strong></span>
+        <input type="range" id="sims-slider" min="40" max="260" step="20" value="120" />
+        <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+          <input type="checkbox" id="chk-vs-jepa" checked />
+          <span>Auto-reply as White</span>
+        </label>
+      </div>
+
+      <div class="score-row">
+        <div class="metric">
+          <div class="k">Black Area</div>
+          <div class="v" id="score-b">0.0</div>
+        </div>
+        <div class="metric">
+          <div class="k">White Area (+2.5)</div>
+          <div class="v" id="score-w">2.5</div>
+        </div>
+        <div class="metric">
+          <div class="k">Captures (B / W)</div>
+          <div class="v" id="captures-bw">0 / 0</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT: Latent MCTS Thought Viewer -->
+    <div class="card">
+      <h2>
+        <span>Latent MCTS Thought Viewer (Zero Go Rules Inside Tree)</span>
+        <span id="mcts-timing">—</span>
+      </h2>
+
+      <div class="eval-bar-wrap">
+        <div class="eval-labels">
+          <span>Black Win Est: <strong id="win-b-pct">50.0%</strong></span>
+          <span>White Win Est: <strong id="win-w-pct">50.0%</strong></span>
+        </div>
+        <div class="eval-bar">
+          <div class="eval-fill" id="eval-fill" style="width: 50%;"></div>
+        </div>
+      </div>
+
+      <table class="cand-table">
+        <thead>
+          <tr>
+            <th>Candidate</th>
+            <th>Latent Visits</th>
+            <th>Policy Prior</th>
+            <th>Win Prob (Mover)</th>
+          </tr>
+        </thead>
+        <tbody id="cand-tbody">
+          <tr><td colspan="4" style="color:var(--muted);padding:14px 8px;">Make a move or click <strong>Analyze (Peek)</strong> to run Latent MCTS.</td></tr>
+        </tbody>
+      </table>
+
+      <div class="pv-section-title" id="pv-title">
+        Principal Variation — boards decoded from <code>s_0 → s_1 → s_2 → s_3 → s_4 ∈ ℝ^{5×5×16}</code> via frozen read-only linear probe:
+      </div>
+      <div class="pv-strip" id="pv-strip"></div>
+
+      <div class="notice">
+        <strong>How this works:</strong> At the root, <code>GoEncoder(board)</code> produces a spatial latent tensor <code>s_0 ∈ ℝ^{5×5×16}</code>.
+        Inside MCTS, the rules engine is never called — each branch expands via <code>s_{t+1} = GoPredictor(s_t, move)</code> and evaluates via <code>GoValuePolicyHead(s_{t+1})</code>.
+        The mini-boards above are decoded after the fact by a frozen single-layer linear probe (zero training gradient into JEPA), showing how JEPA represents stones, captures, and territory purely in latent space.
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const COLS = ['A', 'B', 'C', 'D', 'E'];
+const ROWS = ['5', '4', '3', '2', '1'];
+
+function actionLabel(a) {
+  if (a === 25) return 'PASS';
+  const r = Math.floor(a / 5);
+  const c = a % 5;
+  return COLS[c] + ROWS[r];
+}
+
+let state = null;
+let historyStack = [];
+let lastMove = null;
+let lastMcts = null;
+let selectedCandIdx = 0;
+let overlayMode = 'visits';
+let busy = false;
+let autoPlayTimer = null;
+
+function setError(msg) {
+  document.getElementById('err-toast').textContent = msg || '';
+}
+
+function setBusy(v, label) {
+  busy = v;
+  document.getElementById('search-badge').textContent = v ? (label || 'Thinking in ℝ^{5×5×16}…') : 'Ready';
+  for (const id of ['btn-pass', 'btn-ai-step', 'btn-analyze', 'btn-undo', 'btn-reset', 'btn-puzzle-cap', 'btn-puzzle-fight']) {
+    document.getElementById(id).disabled = v;
+  }
+}
+
+async function api(path, payload) {
+  const opts = payload !== undefined
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }
+    : { method: 'GET' };
+  const res = await fetch(path, opts);
+  return await res.json();
+}
+
+function renderBoard() {
+  if (!state) return;
+  const svg = document.getElementById('board');
+  const pad = 50;
+  const step = 70; // 50 + 4*70 = 330, margin 50 on both sides => 380
+
+  const parts = [];
+  parts.push(`
+    <defs>
+      <linearGradient id="wood" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#cfa263"/>
+        <stop offset="100%" stop-color="#b58345"/>
+      </linearGradient>
+      <radialGradient id="bStone" cx="35%" cy="32%" r="65%">
+        <stop offset="0%" stop-color="#4b5563"/>
+        <stop offset="45%" stop-color="#18181b"/>
+        <stop offset="100%" stop-color="#050507"/>
+      </radialGradient>
+      <radialGradient id="wStone" cx="35%" cy="30%" r="68%">
+        <stop offset="0%" stop-color="#ffffff"/>
+        <stop offset="70%" stop-color="#e2e8f0"/>
+        <stop offset="100%" stop-color="#94a3b8"/>
+      </radialGradient>
+      <filter id="drop" x="-20%" y="-20%" width="140%" height="140%">
+        <feDropShadow dx="1.5" dy="2.5" stdDeviation="2.2" flood-color="#000" flood-opacity="0.45"/>
+      </filter>
+    </defs>
+    <rect x="0" y="0" width="380" height="380" rx="10" fill="url(#wood)"/>
+  `);
+
+  // Grid lines & labels
+  for (let i = 0; i < 5; i++) {
+    const pos = pad + i * step;
+    parts.push(`<line x1="${pad}" y1="${pos}" x2="${pad + 4 * step}" y2="${pos}" stroke="#3b2912" stroke-width="1.6"/>`);
+    parts.push(`<line x1="${pos}" y1="${pad}" x2="${pos}" y2="${pad + 4 * step}" stroke="#3b2912" stroke-width="1.6"/>`);
+    parts.push(`<text x="${pos}" y="26" text-anchor="middle" font-size="13" font-weight="600" fill="#3b2912">${COLS[i]}</text>`);
+    parts.push(`<text x="20" y="${pos + 5}" text-anchor="middle" font-size="13" font-weight="600" fill="#3b2912">${ROWS[i]}</text>`);
+  }
+
+  // Star points (center + 4 corners of inner 3x3)
+  for (const [r, c] of [[1,1],[1,3],[2,2],[3,1],[3,3]]) {
+    parts.push(`<circle cx="${pad + c * step}" cy="${pad + r * step}" r="3.6" fill="#3b2912"/>`);
+  }
+
+  const legalSet = new Set(state.legal_actions || []);
+  const maxVisits = lastMcts ? Math.max(1, ...lastMcts.visits.slice(0, 25)) : 1;
+  const maxPrior = lastMcts ? Math.max(0.01, ...lastMcts.priors.slice(0, 25)) : 1;
+
+  for (let r = 0; r < 5; r++) {
+    for (let c = 0; c < 5; c++) {
+      const idx = r * 5 + c;
+      const cx = pad + c * step;
+      const cy = pad + r * step;
+      const v = state.board[idx];
+
+      // Overlay heat on empty cells
+      if (v === 0 && lastMcts && overlayMode !== 'off') {
+        const val = overlayMode === 'visits' ? lastMcts.visits[idx] : lastMcts.priors[idx];
+        const norm = overlayMode === 'visits' ? val / maxVisits : val / maxPrior;
+        if (val > 0 && norm > 0.04) {
+          const rad = 11 + norm * 14;
+          const fill = overlayMode === 'visits' ? `rgba(56, 189, 248, ${0.18 + 0.55 * norm})` : `rgba(52, 211, 153, ${0.16 + 0.52 * norm})`;
+          const txt = overlayMode === 'visits' ? `${val}` : `${Math.round(val * 100)}%`;
+          parts.push(`<circle cx="${cx}" cy="${cy}" r="${rad.toFixed(1)}" fill="${fill}" stroke="rgba(12,14,19,0.55)" stroke-width="1"/>`);
+          parts.push(`<text x="${cx}" y="${cy + 4}" text-anchor="middle" font-size="11" font-weight="700" fill="#0c0e13">${txt}</text>`);
+        }
+      }
+
+      // Stones
+      if (v === 1 || v === -1) {
+        parts.push(`<circle cx="${cx}" cy="${cy}" r="27" fill="url(#${v === 1 ? 'bStone' : 'wStone'})" filter="url(#drop)"/>`);
+        if (lastMove === idx) {
+          parts.push(`<circle cx="${cx}" cy="${cy}" r="8" fill="none" stroke="${v === 1 ? '#38bdf8' : '#0284c7'}" stroke-width="2.6"/>`);
+        }
+      } else if (!state.game_over && legalSet.has(idx)) {
+        // Clickable target + ghost preview
+        const ghostFill = state.to_play === 1 ? '#111827' : '#f8fafc';
+        parts.push(`
+          <g class="cell-hit" data-idx="${idx}">
+            <rect x="${cx - 32}" y="${cy - 32}" width="64" height="64" fill="transparent"/>
+            <circle class="hover-ghost" cx="${cx}" cy="${cy}" r="25" fill="${ghostFill}"/>
+          </g>
+        `);
+      }
+    }
+  }
+
+  svg.innerHTML = parts.join('');
+  svg.querySelectorAll('.cell-hit').forEach(el => {
+    el.addEventListener('click', () => onCellClick(Number(el.dataset.idx)));
+  });
+
+  // Update status & scores
+  document.getElementById('move-counter').textContent = `Move ${state.move_count}`;
+  document.getElementById('score-b').textContent = state.score.black.toFixed(1);
+  document.getElementById('score-w').textContent = state.score.white.toFixed(1);
+  document.getElementById('captures-bw').textContent = `${state.captures_b} / ${state.captures_w}`;
+
+  const tb = document.getElementById('turn-badge');
+  if (state.game_over) {
+    const winner = state.score.diff > 0 ? `Black wins by +${state.score.diff.toFixed(1)}` : `White wins by +${(-state.score.diff).toFixed(1)}`;
+    tb.innerHTML = `<span class="stone-dot ${state.score.diff > 0 ? 'black' : 'white'}"></span><span>Game Over — ${winner}</span>`;
+  } else {
+    const isB = state.to_play === 1;
+    const role = isB ? 'Black to play' : 'White to play';
+    const passHint = state.passes === 1 ? ' (opponent passed)' : '';
+    tb.innerHTML = `<span class="stone-dot ${isB ? 'black' : 'white'}"></span><span>${role}${passHint}</span>`;
+  }
+}
+
+function miniBoardSvg(board, highlightAction) {
+  const pad = 16;
+  const step = 19;
+  const parts = [`<svg width="108" height="108" viewBox="0 0 108 108" style="border-radius:6px;display:block;margin:0 auto;">`];
+  parts.push(`<rect x="0" y="0" width="108" height="108" rx="6" fill="#c39557"/>`);
+  for (let i = 0; i < 5; i++) {
+    const p = pad + i * step;
+    parts.push(`<line x1="${pad}" y1="${p}" x2="${pad + 4 * step}" y2="${p}" stroke="#3b2912" stroke-width="1"/>`);
+    parts.push(`<line x1="${p}" y1="${pad}" x2="${p}" y2="${pad + 4 * step}" stroke="#3b2912" stroke-width="1"/>`);
+  }
+  for (let r = 0; r < 5; r++) {
+    for (let c = 0; c < 5; c++) {
+      const idx = r * 5 + c;
+      const cx = pad + c * step;
+      const cy = pad + r * step;
+      const v = board[idx];
+      if (v === 1 || v === -1) {
+        parts.push(`<circle cx="${cx}" cy="${cy}" r="7.4" fill="${v === 1 ? '#111827' : '#f8fafc'}" stroke="${v === 1 ? '#000' : '#64748b'}" stroke-width="0.8"/>`);
+      }
+      if (highlightAction === idx) {
+        parts.push(`<circle cx="${cx}" cy="${cy}" r="8.6" fill="none" stroke="#38bdf8" stroke-width="1.8"/>`);
+      }
+    }
+  }
+  parts.push(`</svg>`);
+  return parts.join('');
+}
+
+function renderMctsPanel() {
+  if (!lastMcts) {
+    document.getElementById('mcts-timing').textContent = '—';
+    document.getElementById('cand-tbody').innerHTML =
+      `<tr><td colspan="4" style="color:var(--muted);padding:14px 8px;">Make a move or click <strong>Analyze (Peek)</strong> to run Latent MCTS.</td></tr>`;
+    document.getElementById('pv-strip').innerHTML = '';
+    return;
+  }
+
+  const wb = (lastMcts.root_win_black * 100).toFixed(1);
+  const ww = ((1 - lastMcts.root_win_black) * 100).toFixed(1);
+  document.getElementById('win-b-pct').textContent = `${wb}%`;
+  document.getElementById('win-w-pct').textContent = `${ww}%`;
+  document.getElementById('eval-fill').style.width = `${wb}%`;
+  document.getElementById('mcts-timing').textContent = `${lastMcts.n_sims} latent sims in ${lastMcts.search_ms} ms`;
+
+  const cands = lastMcts.candidates || [];
+  if (selectedCandIdx >= cands.length) selectedCandIdx = 0;
+  const maxV = Math.max(1, ...cands.map(c => c.visits));
+
+  const tbody = document.getElementById('cand-tbody');
+  tbody.innerHTML = cands.map((c, i) => {
+    const barW = Math.max(4, Math.round((c.visits / maxV) * 86));
+    const sel = i === selectedCandIdx ? 'selected' : '';
+    return `
+      <tr class="cand-row ${sel}" data-ci="${i}">
+        <td><strong>${actionLabel(c.action)}</strong>${i === 0 ? ' <span style="color:var(--emerald);font-size:11px;">★ chosen</span>' : ''}</td>
+        <td><span class="visit-bar" style="width:${barW}px"></span>${c.visits}</td>
+        <td>${(c.prior * 100).toFixed(1)}%</td>
+        <td>${(c.win_prob * 100).toFixed(1)}%</td>
+      </tr>
+    `;
+  }).join('');
+
+  tbody.querySelectorAll('.cand-row').forEach(tr => {
+    tr.addEventListener('click', () => {
+      selectedCandIdx = Number(tr.dataset.ci);
+      renderMctsPanel();
+    });
+  });
+
+  // Render Principal Variation (s_0 -> s_1 -> s_2 -> s_3 -> s_4)
+  const strip = document.getElementById('pv-strip');
+  const chosenCand = cands[selectedCandIdx];
+  const cards = [];
+
+  if (lastMcts.root_imagined_board) {
+    cards.push(`
+      <div class="pv-step root-step">
+        <div class="pv-head"><span>s₀ (Encoded)</span><span style="color:var(--accent)">Root</span></div>
+        ${miniBoardSvg(lastMcts.root_imagined_board, -1)}
+        <div class="pv-sub">Encoder(board)</div>
+      </div>
+    `);
+  }
+
+  if (chosenCand && chosenCand.pv) {
+    chosenCand.pv.forEach((step, idx) => {
+      cards.push(`<div class="pv-arrow">→</div>`);
+      const moverDot = `<span class="stone-dot ${step.mover === 1 ? 'black' : 'white'}" style="width:10px;height:10px;"></span>`;
+      cards.push(`
+        <div class="pv-step">
+          <div class="pv-head"><span>s${idx + 1}: ${actionLabel(step.action)}</span>${moverDot}</div>
+          ${miniBoardSvg(step.imagined_board, step.action)}
+          <div class="pv-sub">${step.visits}v · ${(step.win_prob * 100).toFixed(0)}% win</div>
+        </div>
+      `);
+    });
+  }
+  strip.innerHTML = cards.join('');
+}
+
+function getSims() {
+  return Number(document.getElementById('sims-slider').value);
+}
+
+async function onCellClick(action) {
+  if (busy || !state || state.game_over) return;
+  stopAutoPlay();
+  setError('');
+  historyStack.push({ state: structuredClone(state), lastMove });
+  const res = await api('/api/move', { state, action });
+  if (!res.ok) {
+    historyStack.pop();
+    setError(res.error || 'Illegal move');
+    return;
+  }
+  state = res.state;
+  lastMove = action;
+  renderBoard();
+
+  if (!state.game_over && document.getElementById('chk-vs-jepa').checked) {
+    await runAiStep();
+  }
+}
+
+async function runAiStep() {
+  if (busy || !state || state.game_over) return;
+  setError('');
+  setBusy(true, `Running ${getSims()} latent sims…`);
+  try {
+    historyStack.push({ state: structuredClone(state), lastMove });
+    const res = await api('/api/ai_move', { state, n_sims: getSims(), apply: true });
+    if (!res.ok) {
+      historyStack.pop();
+      setError(res.error || 'AI move failed');
+      return;
+    }
+    state = res.state;
+    lastMove = res.action;
+    lastMcts = res.mcts;
+    selectedCandIdx = 0;
+    renderBoard();
+    renderMctsPanel();
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function runAnalyze() {
+  if (busy || !state || state.game_over) return;
+  setError('');
+  setBusy(true, `Analyzing (${getSims()} latent sims)…`);
+  try {
+    const res = await api('/api/analyze', { state, n_sims: getSims(), apply: false });
+    if (!res.ok) {
+      setError(res.error || 'Analyze failed');
+      return;
+    }
+    state = res.state;
+    lastMcts = res.mcts;
+    selectedCandIdx = 0;
+    renderBoard();
+    renderMctsPanel();
+  } finally {
+    setBusy(false);
+  }
+}
+
+function stopAutoPlay() {
+  if (autoPlayTimer) {
+    clearTimeout(autoPlayTimer);
+    autoPlayTimer = null;
+  }
+  document.getElementById('btn-autoplay').classList.remove('active');
+  document.getElementById('btn-autoplay').textContent = 'Auto-Play JEPA vs JEPA';
+}
+
+async function autoPlayTick() {
+  if (!autoPlayTimer) return;
+  if (!state || state.game_over) {
+    stopAutoPlay();
+    return;
+  }
+  await runAiStep();
+  if (autoPlayTimer && state && !state.game_over) {
+    autoPlayTimer = setTimeout(autoPlayTick, 350);
+  } else {
+    stopAutoPlay();
+  }
+}
+
+function loadCustomBoard(boardArr, toPlay, moveCount) {
+  stopAutoPlay();
+  historyStack = [];
+  lastMove = null;
+  lastMcts = null;
+  state = {
+    board: boardArr,
+    to_play: toPlay,
+    passes: 0,
+    ko_point: -1,
+    move_count: moveCount,
+    captures_b: 0,
+    captures_w: 0,
+    legal_actions: boardArr.map((v, i) => v === 0 ? i : -1).filter(i => i >= 0).concat([25]),
+    game_over: false,
+    score: { black: 0, white: 2.5, diff: -2.5 },
+  };
+  renderBoard();
+  renderMctsPanel();
+  runAnalyze();
+}
+
+async function boot() {
+  const info = await api('/api/info');
+  document.getElementById('model-pills').innerHTML = `
+    <span class="pill">Params: <strong>${info.param_count.toLocaleString()}</strong></span>
+    <span class="pill">Latent: <strong>ℝ<sup>${info.latent_shape.join('×')}</sup></strong></span>
+    <span class="pill">Trained: <strong>${(info.train_ms / 1000).toFixed(1)}s</strong></span>
+    <span class="pill">Probe (s₀ / 1-step ŝ₁): <strong>${(info.probe_val_acc * 100).toFixed(1)}% / ${(info.probe_imagined_acc * 100).toFixed(1)}%</strong></span>
+  `;
+  state = info.initial_state;
+  renderBoard();
+  renderMctsPanel();
+}
+
+document.getElementById('sims-slider').addEventListener('input', e => {
+  document.getElementById('sims-label').textContent = e.target.value;
+});
+
+document.querySelectorAll('.ov-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    overlayMode = btn.dataset.ov;
+    document.querySelectorAll('.ov-btn').forEach(b => b.classList.toggle('active', b === btn));
+    renderBoard();
+  });
+});
+
+document.getElementById('btn-pass').addEventListener('click', () => onCellClick(25));
+document.getElementById('btn-ai-step').addEventListener('click', () => { stopAutoPlay(); runAiStep(); });
+document.getElementById('btn-analyze').addEventListener('click', () => { stopAutoPlay(); runAnalyze(); });
+
+document.getElementById('btn-autoplay').addEventListener('click', () => {
+  if (autoPlayTimer) {
+    stopAutoPlay();
+  } else {
+    document.getElementById('btn-autoplay').classList.add('active');
+    document.getElementById('btn-autoplay').textContent = 'Stop Auto-Play';
+    autoPlayTimer = setTimeout(autoPlayTick, 50);
+  }
+});
+
+document.getElementById('btn-undo').addEventListener('click', () => {
+  stopAutoPlay();
+  if (!historyStack.length) return;
+  const prev = historyStack.pop();
+  state = prev.state;
+  lastMove = prev.lastMove;
+  lastMcts = null;
+  renderBoard();
+  renderMctsPanel();
+});
+
+document.getElementById('btn-reset').addEventListener('click', async () => {
+  stopAutoPlay();
+  historyStack = [];
+  lastMove = null;
+  lastMcts = null;
+  const info = await api('/api/info');
+  state = info.initial_state;
+  renderBoard();
+  renderMctsPanel();
+});
+
+document.getElementById('btn-puzzle-cap').addEventListener('click', () => {
+  // 2-Stone White group at C3(12), D3(13) in atari — Black E3(14) captures both!
+  const b = Array(25).fill(0);
+  for (const idx of [7, 8, 11, 17, 18]) b[idx] = 1;
+  for (const idx of [12, 13]) b[idx] = -1;
+  loadCustomBoard(b, 1, 10);
+});
+
+document.getElementById('btn-puzzle-fight').addEventListener('click', () => {
+  // Tactical center clash
+  const b = Array(25).fill(0);
+  for (const idx of [6, 12, 16, 17]) b[idx] = 1;
+  for (const idx of [7, 11, 13, 18]) b[idx] = -1;
+  loadCustomBoard(b, 1, 8);
+});
+
+boot();
+</script>
+</body>
+</html>
