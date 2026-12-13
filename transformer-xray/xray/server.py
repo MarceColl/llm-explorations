@@ -92,6 +92,17 @@ def make_handler(engine: QwenXRayEngine) -> type[BaseHTTPRequestHandler]:
                         )
                         self._send_json(data)
                         return
+                    if self.path == "/api/geometry":
+                        layer_idx = int(body.get("layer", 0))
+                        pos = body.get("pos")
+                        track_id = body.get("track_token_id")
+                        data = engine.inspect_layer_geometry(
+                            layer_idx,
+                            pos=int(pos) if pos is not None else None,
+                            track_token_id=int(track_id) if track_id is not None else None,
+                        )
+                        self._send_json(data)
+                        return
                 self.send_error(HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)

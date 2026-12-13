@@ -499,6 +499,40 @@
   }
   .sparsity-bar strong { color: var(--mlp); }
 
+  /* Geometry Canvases */
+  .geo-grid {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 10px;
+  }
+  @media (max-width: 980px) { .geo-grid { grid-template-columns: 1fr; } }
+  .geo-card {
+    background: #090d14;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 10px 12px;
+  }
+  .geo-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 6px;
+  }
+  .geo-hdr h4 { margin: 0; font-size: 12px; color: var(--text); }
+  .geo-toggles {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    color: var(--muted);
+  }
+  .geo-toggles label { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  svg.geo-svg { width: 100%; height: 390px; display: block; background: #070a10; border-radius: 7px; border: 1px solid #1a2334; }
+  .geo-caption { font-family: var(--mono); font-size: 10.5px; color: var(--dim); margin-top: 6px; }
+
   .hint { font-size: 11px; color: var(--dim); }
   .kbd {
     font-family: var(--mono);
@@ -607,9 +641,10 @@
           <span class="meta" id="internals-ms"></span>
         </div>
         <div class="internals-tabs">
-          <button class="int-tab active" data-tab="heads">1. Attention Heads (H0..H11)</button>
+          <button class="int-tab" data-tab="heads">1. Attention Heads (H0..H11)</button>
           <button class="int-tab" data-tab="neurons">2. Top MLP Neurons (8,960)</button>
           <button class="int-tab" data-tab="matrix">3. Full T×T Attention Matrix</button>
+          <button class="int-tab active" data-tab="geometry">4. Geometry (2D Plane &amp; PCA)</button>
         </div>
         <div id="internals-body"></div>
       </div>
@@ -620,9 +655,11 @@
 <script>
 let STATE = null;
 let INTERNALS = null;
+let GEOMETRY = null;
 let SELECTED_LAYER = 22;
 let SELECTED_HEAD = -1; // -1 = mean
-let INTERNALS_TAB = "heads";
+let INTERNALS_TAB = "geometry";
+let GEO_OPTS = { heads: true, neurons: true, hyperplanes: true, rays: true };
 let ABLATION = { mute_attn: [], mute_mlp: [], mute_heads: [] };
 
 function fmtTok(s) {
@@ -693,20 +730,19 @@ async function runInspect(pos, trackTokenId = null) {
 
 async function fetchInternals() {
   if (!STATE) return;
-  const res = await fetch("/api/layer_internals", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({
-      layer: SELECTED_LAYER,
-      pos: STATE.selected_pos,
-      track_token_id: STATE.tracked.id,
-    }),
+  const payload = JSON.stringify({
+    layer: SELECTED_LAYER,
+    pos: STATE.selected_pos,
+    track_token_id: STATE.tracked.id,
   });
-  const data = await res.json();
-  if (!data.error) {
-    INTERNALS = data;
-    renderInternals();
-  }
+  const [r1, r2] = await Promise.all([
+    fetch("/api/layer_internals", { method: "POST", headers: {"Content-Type": "application/json"}, body: payload }),
+    fetch("/api/geometry", { method: "POST", headers: {"Content-Type": "application/json"}, body: payload }),
+  ]);
+  const [d1, d2] = await Promise.all([r1.json(), r2.json()]);
+  if (!d1.error) INTERNALS = d1;
+  if (!d2.error) GEOMETRY = d2;
+  renderInternals();
 }
 
 function toggleMuteAttn(l) {
@@ -1234,10 +1270,249 @@ function renderInternals() {
     body.querySelectorAll("[data-jump-pos]").forEach(el => {
       el.onclick = () => runInspect(Number(el.dataset.jumpPos), null);
     });
+  } else if (INTERNALS_TAB === "geometry" && GEOMETRY) {
+    renderGeometry(body);
   }
 
   body.querySelectorAll("[data-track-id]").forEach(el => {
     el.addEventListener("click", () => runInspect(STATE.selected_pos, Number(el.dataset.trackId)));
+  });
+}
+
+function renderGeometry(body) {
+  const pl = GEOMETRY.plane;
+  const pca = GEOMETRY.pca;
+
+  // --- SVG 1: Exact Layer L Plane span(Δ_attn, Δ_mlp) ---
+  const W = 540, H = 390, pad = 44;
+  // Collect all key coordinates to auto-fit viewport with margin
+  const ptsU = [0, pl.x_mid[0], pl.x_out[0]];
+  const ptsV = [0, pl.x_mid[1], pl.x_out[1]];
+  let cu = 0, cv = 0;
+  const headChain = [];
+  for (const h of pl.heads) {
+    const nu = cu + h.du, nv = cv + h.dv;
+    headChain.push({ ...h, u0: cu, v0: cv, u1: nu, v1: nv });
+    ptsU.push(nu); ptsV.push(nv);
+    cu = nu; cv = nv;
+  }
+  cu = pl.x_mid[0]; cv = pl.x_mid[1];
+  const neuronChain = [];
+  for (const n of pl.neurons) {
+    const nu = cu + n.du, nv = cv + n.dv;
+    neuronChain.push({ ...n, u0: cu, v0: cv, u1: nu, v1: nv });
+    ptsU.push(nu); ptsV.push(nv);
+    cu = nu; cv = nv;
+  }
+
+  let minU = Math.min(...ptsU), maxU = Math.max(...ptsU);
+  let minV = Math.min(...ptsV), maxV = Math.max(...ptsV);
+  const span = Math.max(maxU - minU, maxV - minV, 8) * 1.28;
+  const midU = (minU + maxU) / 2, midV = (minV + maxV) / 2;
+  // Isotropic scale so angles (like 88.0 deg!) are 100% visually true!
+  const scale = Math.min((W - 2 * pad) / span, (H - 2 * pad) / span);
+  const sx = u => W / 2 + (u - midU) * scale;
+  const sy = v => H / 2 - (v - midV) * scale;
+  const uLeft = midU - (W / 2 - 12) / scale, uRight = midU + (W / 2 - 12) / scale;
+  const vBot = midV - (H / 2 - 12) / scale, vTop = midV + (H / 2 - 12) / scale;
+
+  let s1 = `<defs>
+    <marker id="arr-attn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#38bdf8"/></marker>
+    <marker id="arr-mlp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#f59e0b"/></marker>
+    <marker id="arr-tot" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#a78bfa"/></marker>
+    <marker id="arr-h" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#7dd3fc"/></marker>
+    <marker id="arr-n" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto-start-reverse"><path d="M0,1 L9,5 L0,9 z" fill="#fcd34d"/></marker>
+  </defs>`;
+
+  // Subtle axes through x_in (0, 0)
+  s1 += `<line x1="12" y1="${sy(0).toFixed(1)}" x2="${W-12}" y2="${sy(0).toFixed(1)}" stroke="#1b2436" stroke-width="1"/>`;
+  s1 += `<line x1="${sx(0).toFixed(1)}" y1="12" x2="${sx(0).toFixed(1)}" y2="${H-12}" stroke="#1b2436" stroke-width="1"/>`;
+  s1 += `<text x="${W-14}" y="${(sy(0)-5).toFixed(1)}" text-anchor="end" fill="#475569" font-size="9.5" font-family="monospace">ê₁ = Δ_attn / ‖Δ_attn‖</text>`;
+  s1 += `<text x="${(sx(0)+5).toFixed(1)}" y="20" fill="#475569" font-size="9.5" font-family="monospace">ê₂ = Δ_mlp,⊥</text>`;
+
+  // Exact SwiGLU gate hyperplanes: a*u + b*v + c0 = 0
+  if (GEO_OPTS.hyperplanes) {
+    const hpColors = ["#f472b6", "#fb7185", "#c084fc", "#38bdf8", "#facc15"];
+    let shownHp = 0;
+    for (let hi = 0; hi < pl.hyperplanes.length && shownHp < 4; hi++) {
+      const hp = pl.hyperplanes[hi];
+      const mag = Math.hypot(hp.a, hp.b);
+      if (mag < 0.02) continue;
+      // Find intersections with viewport box [uLeft, uRight] x [vBot, vTop]
+      const hits = [];
+      if (Math.abs(hp.b) > 1e-5) {
+        for (const u of [uLeft, uRight]) {
+          const v = -(hp.a * u + hp.c0) / hp.b;
+          if (v >= vBot && v <= vTop) hits.push([u, v]);
+        }
+      }
+      if (Math.abs(hp.a) > 1e-5) {
+        for (const v of [vBot, vTop]) {
+          const u = -(hp.b * v + hp.c0) / hp.a;
+          if (u >= uLeft && u <= uRight) hits.push([u, v]);
+        }
+      }
+      if (hits.length >= 2) {
+        const col = hpColors[shownHp % hpColors.length];
+        const [p1, p2] = [hits[0], hits[hits.length - 1]];
+        const mxU = (p1[0] + p2[0]) / 2, mxV = (p1[1] + p2[1]) / 2;
+        const nU = (hp.a / mag) * (span * 0.045), nV = (hp.b / mag) * (span * 0.045);
+        s1 += `<line x1="${sx(p1[0]).toFixed(1)}" y1="${sy(p1[1]).toFixed(1)}" x2="${sx(p2[0]).toFixed(1)}" y2="${sy(p2[1]).toFixed(1)}" stroke="${col}" stroke-width="1.3" stroke-dasharray="5,4" opacity="0.72"><title>Neuron #${hp.neuron} (${esc(fmtTok(hp.top_token))}) gate=0 hyperplane | gate(x_in)=${hp.gate_in} → gate(x_mid)=${hp.gate_mid}</title></line>`;
+        // Small normal arrow pointing into the ACTIVE half-space (gate > 0)
+        s1 += `<line x1="${sx(mxU).toFixed(1)}" y1="${sy(mxV).toFixed(1)}" x2="${sx(mxU + nU).toFixed(1)}" y2="${sy(mxV + nV).toFixed(1)}" stroke="${col}" stroke-width="1.6" opacity="0.85"/>`;
+        s1 += `<text x="${(sx(mxU + nU*1.3)).toFixed(1)}" y="${(sy(mxV + nV*1.3)).toFixed(1)}" fill="${col}" font-size="9.5" font-family="monospace" opacity="0.9">g#${hp.neuron}=0 (+ON)</text>`;
+        shownHp++;
+      }
+    }
+  }
+
+  // Projected lm_head vocabulary rays from x_mid
+  if (GEO_OPTS.rays) {
+    const topRays = [...pl.vocab_rays].sort((a, b) => b.in_plane - a.in_plane).slice(0, 7);
+    const rayR = span * 0.34;
+    for (const r of topRays) {
+      if (r.in_plane < 0.03) continue;
+      const du = (r.u / r.in_plane) * rayR * Math.min(1, r.in_plane * 3.5);
+      const dv = (r.v / r.in_plane) * rayR * Math.min(1, r.in_plane * 3.5);
+      const u1 = pl.x_mid[0] + du, v1 = pl.x_mid[1] + dv;
+      const isTr = r.id === STATE.tracked.id;
+      const col = isTr ? "#34d399" : "#64748b";
+      s1 += `<line x1="${sx(pl.x_mid[0]).toFixed(1)}" y1="${sy(pl.x_mid[1]).toFixed(1)}" x2="${sx(u1).toFixed(1)}" y2="${sy(v1).toFixed(1)}" stroke="${col}" stroke-width="${isTr ? 1.5 : 1}" stroke-dasharray="2,3" opacity="${isTr ? 0.9 : 0.65}"><title>lm_head e("${esc(fmtTok(r.token))}"): in-plane cos=${r.in_plane}</title></line>`;
+      s1 += `<text x="${(sx(u1) + (du >= 0 ? 4 : -4)).toFixed(1)}" y="${(sy(v1) + (dv >= 0 ? -3 : 10)).toFixed(1)}" text-anchor="${du >= 0 ? "start" : "end"}" fill="${isTr ? "#34d399" : "#94a3b8"}" font-size="10" font-family="monospace" font-weight="${isTr ? 700 : 400}" style="cursor:pointer" data-track-id="${r.id}">${esc(fmtTok(r.token))}</text>`;
+    }
+  }
+
+  // Individual Attention Head vectors chained head-to-tail (exact sum = Δ_attn!)
+  if (GEO_OPTS.heads) {
+    headChain.forEach((h, idx) => {
+      const len = Math.hypot(h.du, h.dv);
+      if (len < 0.25) return;
+      s1 += `<line x1="${sx(h.u0).toFixed(1)}" y1="${sy(h.v0).toFixed(1)}" x2="${sx(h.u1).toFixed(1)}" y2="${sy(h.v1).toFixed(1)}" stroke="#7dd3fc" stroke-width="1.6" opacity="0.85" marker-end="url(#arr-h)"><title>Head H${h.head} (top attn: '${esc(fmtTok(h.top_attended))}' ${(h.top_weight*100).toFixed(0)}%) | ‖Δ‖=${h.norm} (${h.in_plane_pct}% in plane) | pushes '${esc(fmtTok(h.top_token))}'</title></line>`;
+      if (idx < 2 && len > span * 0.06) {
+        const lu = (h.u0 + h.u1) / 2, lv = (h.v0 + h.v1) / 2;
+        s1 += `<text x="${sx(lu).toFixed(1)}" y="${(sy(lv) + 13).toFixed(1)}" text-anchor="middle" fill="#7dd3fc" font-size="9.5" font-family="monospace">H${h.head}→${esc(fmtTok(h.top_attended))}</text>`;
+      }
+    });
+  }
+
+  // Top-8 SwiGLU MLP Neuron vectors chained head-to-tail from x_mid
+  if (GEO_OPTS.neurons) {
+    neuronChain.forEach((n, idx) => {
+      const len = Math.hypot(n.du, n.dv);
+      if (len < 0.25) return;
+      s1 += `<line x1="${sx(n.u0).toFixed(1)}" y1="${sy(n.v0).toFixed(1)}" x2="${sx(n.u1).toFixed(1)}" y2="${sy(n.v1).toFixed(1)}" stroke="#fcd34d" stroke-width="1.6" opacity="0.88" marker-end="url(#arr-n)"><title>Neuron #${n.neuron} (act=${fmtSigned(n.activation)}) | ‖Δ‖=${n.norm} (${n.in_plane_pct}% in plane) | writes '${esc(fmtTok(n.top_token))}'</title></line>`;
+      if (idx < 3 && len > span * 0.05) {
+        const lu = (n.u0 + n.u1) / 2, lv = (n.v0 + n.v1) / 2;
+        s1 += `<text x="${(sx(lu) + 6).toFixed(1)}" y="${sy(lv).toFixed(1)}" fill="#fcd34d" font-size="9.5" font-family="monospace">#${n.neuron} ${esc(fmtTok(n.top_token))}</text>`;
+      }
+    });
+    if (neuronChain.length) {
+      const lastN = neuronChain[neuronChain.length - 1];
+      s1 += `<line x1="${sx(lastN.u1).toFixed(1)}" y1="${sy(lastN.v1).toFixed(1)}" x2="${sx(pl.x_out[0]).toFixed(1)}" y2="${sy(pl.x_out[1]).toFixed(1)}" stroke="#f59e0b" stroke-width="1.1" stroke-dasharray="2,3" opacity="0.55"><title>Remaining 8,952 smaller MLP neurons</title></line>`;
+    }
+  }
+
+  // Main Layer Triangle: Δ_attn (cyan), Δ_mlp (amber), Δ_total (violet dashed)
+  s1 += `<line x1="${sx(0).toFixed(1)}" y1="${sy(0).toFixed(1)}" x2="${sx(pl.x_out[0]).toFixed(1)}" y2="${sy(pl.x_out[1]).toFixed(1)}" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="4,4" opacity="0.7" marker-end="url(#arr-tot)"><title>Total layer displacement Δ_total = Δ_attn + Δ_mlp</title></line>`;
+  s1 += `<line x1="${sx(0).toFixed(1)}" y1="${sy(0).toFixed(1)}" x2="${sx(pl.x_mid[0]).toFixed(1)}" y2="${sy(pl.x_mid[1]).toFixed(1)}" stroke="#38bdf8" stroke-width="2.8" marker-end="url(#arr-attn)"><title>Δ_attn: ‖Δ_attn‖ = ${pl.da_norm} (100% in plane)</title></line>`;
+  s1 += `<line x1="${sx(pl.x_mid[0]).toFixed(1)}" y1="${sy(pl.x_mid[1]).toFixed(1)}" x2="${sx(pl.x_out[0]).toFixed(1)}" y2="${sy(pl.x_out[1]).toFixed(1)}" stroke="#f59e0b" stroke-width="2.8" marker-end="url(#arr-mlp)"><title>Δ_mlp: ‖Δ_mlp‖ = ${pl.dm_norm} (100% in plane) | angle to Δ_attn = ${pl.angle_deg}°</title></line>`;
+
+  // Anchor points: x_in, x_mid, x_out
+  s1 += `<circle cx="${sx(0).toFixed(1)}" cy="${sy(0).toFixed(1)}" r="4.5" fill="#a78bfa" stroke="#070a10" stroke-width="1.5"/>`;
+  s1 += `<text x="${(sx(0)-6).toFixed(1)}" y="${(sy(0)+14).toFixed(1)}" text-anchor="end" fill="#e6edf7" font-size="10.5" font-weight="700" font-family="monospace">x_in</text>`;
+
+  s1 += `<circle cx="${sx(pl.x_mid[0]).toFixed(1)}" cy="${sy(pl.x_mid[1]).toFixed(1)}" r="4.5" fill="#38bdf8" stroke="#070a10" stroke-width="1.5"/>`;
+  s1 += `<text x="${(sx(pl.x_mid[0])+7).toFixed(1)}" y="${(sy(pl.x_mid[1])+14).toFixed(1)}" fill="#38bdf8" font-size="10.5" font-weight="700" font-family="monospace">x_mid (${pl.angle_deg}°)</text>`;
+
+  s1 += `<circle cx="${sx(pl.x_out[0]).toFixed(1)}" cy="${sy(pl.x_out[1]).toFixed(1)}" r="5" fill="#34d399" stroke="#070a10" stroke-width="1.5"/>`;
+  s1 += `<text x="${(sx(pl.x_out[0])+7).toFixed(1)}" y="${(sy(pl.x_out[1])-6).toFixed(1)}" fill="#34d399" font-size="10.5" font-weight="700" font-family="monospace">x_out</text>`;
+
+  // --- SVG 2: 28-Layer Trajectory Local PCA ---
+  const W2 = 420, H2 = 390, pad2 = 42;
+  const allX = [...pca.points.map(p => p.x), ...pca.tokens.map(t => t.x)];
+  const allY = [...pca.points.map(p => p.y), ...pca.tokens.map(t => t.y)];
+  const minX2 = Math.min(...allX), maxX2 = Math.max(...allX);
+  const minY2 = Math.min(...allY), maxY2 = Math.max(...allY);
+  const span2 = Math.max(maxX2 - minX2, maxY2 - minY2, 1) * 1.18;
+  const cx2 = (minX2 + maxX2) / 2, cy2 = (minY2 + maxY2) / 2;
+  const sc2 = Math.min((W2 - 2 * pad2) / span2, (H2 - 2 * pad2) / span2);
+  const px = x => W2 / 2 + (x - cx2) * sc2;
+  const py = y => H2 / 2 - (y - cy2) * sc2;
+
+  let s2 = `<line x1="10" y1="${py(0).toFixed(1)}" x2="${W2-10}" y2="${py(0).toFixed(1)}" stroke="#1b2436"/>`;
+  s2 += `<line x1="${px(0).toFixed(1)}" y1="10" x2="${px(0).toFixed(1)}" y2="${H2-10}" stroke="#1b2436"/>`;
+  s2 += `<text x="${W2-12}" y="${H2-10}" text-anchor="end" fill="#475569" font-size="9.5" font-family="monospace">PC1 (${pca.var_pc1_pct}%)</text>`;
+  s2 += `<text x="12" y="18" fill="#475569" font-size="9.5" font-family="monospace">PC2 (${pca.var_pc2_pct}%)</text>`;
+
+  // Landmark lm_head tokens
+  for (const tk of pca.tokens.slice(0, 10)) {
+    const isTr = tk.id === STATE.tracked.id;
+    s2 += `<circle cx="${px(tk.x).toFixed(1)}" cy="${py(tk.y).toFixed(1)}" r="${isTr ? 3.5 : 2.2}" fill="${isTr ? "#34d399" : "#475569"}"/>`;
+    s2 += `<text x="${(px(tk.x)+5).toFixed(1)}" y="${(py(tk.y)+3).toFixed(1)}" fill="${isTr ? "#34d399" : "#64748b"}" font-size="9.5" font-family="monospace" font-weight="${isTr ? 700 : 400}" style="cursor:pointer" data-track-id="${tk.id}">${esc(fmtTok(tk.token))}</text>`;
+  }
+
+  // Smooth connected trajectory E -> L0 -> ... -> L27
+  const pathD = pca.points.map((p, i) => `${i === 0 ? "M" : "L"}${px(p.x).toFixed(1)},${py(p.y).toFixed(1)}`).join(" ");
+  s2 += `<path d="${pathD}" fill="none" stroke="#a78bfa" stroke-width="2" opacity="0.8"/>`;
+
+  // Highlight selected layer jump (L-1 -> L)
+  const selIdx = GEOMETRY.layer + 1;
+  if (selIdx >= 1 && selIdx < pca.points.length) {
+    const pPrev = pca.points[selIdx - 1], pCur = pca.points[selIdx];
+    s2 += `<line x1="${px(pPrev.x).toFixed(1)}" y1="${py(pPrev.y).toFixed(1)}" x2="${px(pCur.x).toFixed(1)}" y2="${py(pCur.y).toFixed(1)}" stroke="#f59e0b" stroke-width="3.2"/>`;
+  }
+
+  for (const p of pca.points) {
+    const isSel = p.layer === SELECTED_LAYER;
+    const isEnd = p.layer === STATE.layers.length - 1;
+    const col = isSel ? "#f59e0b" : (isEnd ? "#34d399" : (p.layer < 0 ? "#94a3b8" : "#a78bfa"));
+    const r = isSel ? 5.5 : (isEnd || p.layer < 0 ? 4 : 2.8);
+    s2 += `<circle cx="${px(p.x).toFixed(1)}" cy="${py(p.y).toFixed(1)}" r="${r}" fill="${col}" stroke="#070a10" stroke-width="1.2" style="cursor:pointer" data-jump-l="${p.layer}"><title>${p.label}: top1="${esc(fmtTok(p.top1))}" (click to inspect)</title></circle>`;
+    if (isSel || p.layer === -1 || p.layer === 10 || p.layer === 12 || p.layer === 22 || isEnd) {
+      s2 += `<text x="${(px(p.x)+6).toFixed(1)}" y="${(py(p.y)-4).toFixed(1)}" fill="${isSel ? "#fbbf24" : "#cbd5e1"}" font-size="9.5" font-weight="${isSel ? 700 : 500}" font-family="monospace">${p.label}</text>`;
+    }
+  }
+
+  body.innerHTML = `
+    <div class="geo-grid">
+      <div class="geo-card">
+        <div class="geo-hdr">
+          <h4>Exact Layer ${GEOMETRY.layer} Plane — span(Δ_attn, Δ_mlp)</h4>
+          <div class="geo-toggles">
+            <label><input type="checkbox" data-geo="heads" ${GEO_OPTS.heads ? "checked" : ""}/>Heads</label>
+            <label><input type="checkbox" data-geo="neurons" ${GEO_OPTS.neurons ? "checked" : ""}/>Top-8 Neurons</label>
+            <label><input type="checkbox" data-geo="hyperplanes" ${GEO_OPTS.hyperplanes ? "checked" : ""}/>Hyperplanes</label>
+            <label><input type="checkbox" data-geo="rays" ${GEO_OPTS.rays ? "checked" : ""}/>lm_head Rays</label>
+          </div>
+        </div>
+        <svg class="geo-svg" viewBox="0 0 ${W} ${H}">${s1}</svg>
+        <div class="geo-caption">
+          Isotropic 2D slice of ℝ¹⁵³⁶ preserving 100% of ‖Δ_attn‖=${pl.da_norm}, ‖Δ_mlp‖=${pl.dm_norm}, and exact angle ${pl.angle_deg}°. Dashed lines = exact SwiGLU gate=0 hyperplanes intersecting this plane.
+        </div>
+      </div>
+
+      <div class="geo-card">
+        <div class="geo-hdr">
+          <h4>28-Layer Trajectory (Local PCA)</h4>
+          <span class="meta">${(pca.var_pc1_pct + pca.var_pc2_pct).toFixed(1)}% var explained</span>
+        </div>
+        <svg class="geo-svg" viewBox="0 0 ${W2} ${H2}">${s2}</svg>
+        <div class="geo-caption">
+          PCA of RMSNorm(x₀..x₂₇) in ℝ¹⁵³⁶ + projected lm_head tokens. Orange segment = Layer ${GEOMETRY.layer} step. Click any node to jump.
+        </div>
+      </div>
+    </div>
+  `;
+
+  body.querySelectorAll("input[data-geo]").forEach(chk => {
+    chk.onchange = () => {
+      GEO_OPTS[chk.dataset.geo] = chk.checked;
+      renderGeometry(body);
+    };
+  });
+  body.querySelectorAll("[data-jump-l]").forEach(el => {
+    const lv = Number(el.dataset.jumpL);
+    if (lv >= 0) el.onclick = () => selectLayer(lv);
   });
 }
 

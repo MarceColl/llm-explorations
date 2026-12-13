@@ -585,3 +585,294 @@ class QwenXRayEngine:
             "matrix_heads": [round_mat(m) for m in w_all_l],
             "internals_ms": round((time.perf_counter() - t0) * 1000, 1),
         }
+
+    def _dequant_weight(self, linear: Any) -> mx.array:
+        if hasattr(linear, "scales") and linear.scales is not None:
+            return mx.dequantize(
+                linear.weight,
+                linear.scales,
+                getattr(linear, "biases", None),
+                group_size=linear.group_size,
+                bits=linear.bits,
+            ).astype(mx.float32)
+        return linear.weight.astype(mx.float32)
+
+    def _token_embed_vecs(self, token_ids: list[int]) -> mx.array:
+        """Exact unembedding vectors e_w in R^D for a list of token IDs."""
+        ids_arr = mx.array(token_ids, dtype=mx.int32)
+        emb = self.model.model.embed_tokens
+        if self.tie_word_embeddings:
+            if hasattr(emb, "scales") and emb.scales is not None:
+                w = mx.dequantize(
+                    emb.weight[ids_arr],
+                    emb.scales[ids_arr],
+                    getattr(emb, "biases", None)[ids_arr] if getattr(emb, "biases", None) is not None else None,
+                    group_size=emb.group_size,
+                    bits=emb.bits,
+                ).astype(mx.float32)
+                return w
+            return emb.weight[ids_arr].astype(mx.float32)
+        w_all = self._dequant_weight(self.model.lm_head)
+        return w_all[ids_arr]
+
+    def inspect_layer_geometry(
+        self,
+        layer_idx: int,
+        *,
+        pos: int | None = None,
+        track_token_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Exact 2D plane span(Δ_attn, Δ_mlp) + 28-layer local PCA trajectory with real hyperplanes & vocab rays."""
+        if self._last_run is None:
+            raise ValueError("No traced prompt cached yet.")
+        import numpy as np
+
+        run = self._last_run
+        t_len = len(run.token_ids)
+        pos = (t_len - 1) if pos is None else max(0, min(pos, t_len - 1))
+        layer_idx = max(0, min(layer_idx, self.n_layers - 1))
+        layer = self.model.model.layers[layer_idx]
+        t0 = time.perf_counter()
+
+        xin = run.x_in[layer_idx][pos]
+        da = run.attn_delta[layer_idx][pos]
+        xmid = run.x_mid[layer_idx][pos]
+        dm = run.mlp_delta[layer_idx][pos]
+        xout = run.x_out[layer_idx][pos]
+
+        # Exact orthonormal basis (e1, e2) spanning (Δ_attn, Δ_mlp) via Gram-Schmidt
+        da_norm = float(mx.sqrt(mx.sum(da * da)).item())
+        dm_norm = float(mx.sqrt(mx.sum(dm * dm)).item())
+        if da_norm > 1e-6:
+            e1 = da / da_norm
+        else:
+            e1 = mx.zeros((self.d_model,), dtype=mx.float32)
+            e1 = e1.at[0].add(1.0)
+        dm_proj1 = float(mx.sum(dm * e1).item())
+        dm_perp = dm - dm_proj1 * e1
+        dm_perp_norm = float(mx.sqrt(mx.sum(dm_perp * dm_perp)).item())
+        if dm_perp_norm > 1e-6:
+            e2 = dm_perp / dm_perp_norm
+        else:
+            e2 = mx.zeros((self.d_model,), dtype=mx.float32)
+            e2 = e2.at[1].add(1.0)
+
+        cos_da_dm = dm_proj1 / max(dm_norm, 1e-8)
+        angle_deg = float(np.degrees(np.arccos(np.clip(cos_da_dm, -1.0, 1.0)))) if (da_norm > 1e-6 and dm_norm > 1e-6) else 90.0
+
+        def proj2(v: mx.array) -> tuple[float, float, float, float]:
+            u = float(mx.sum(v * e1).item())
+            w = float(mx.sum(v * e2).item())
+            full_n = float(mx.sqrt(mx.sum(v * v)).item())
+            in_n = float((u * u + w * w) ** 0.5)
+            pct = round(100.0 * (in_n * in_n) / max(full_n * full_n, 1e-8), 1) if full_n > 1e-6 else 0.0
+            return round(u, 3), round(w, 3), round(full_n, 2), pct
+
+        # 1. Exact per-head vectors Δ_H0 .. Δ_H11 projected onto (e1, e2)
+        h_pos = run.head_outputs[layer_idx][:, pos, :]
+        eye_h = mx.eye(self.n_heads, dtype=h_pos.dtype)[:, :, None]
+        head_blocks = (eye_h * h_pos[None, :, :]).reshape(self.n_heads, self.d_model)
+        head_deltas = layer.self_attn.o_proj(head_blocks).astype(mx.float32)  # [H, D]
+
+        # 2. Top-8 firing SwiGLU neurons + their exact gate hyperplanes g_k · RMSNorm(x) = 0
+        mid_norm = layer.post_attention_layernorm(xmid[None, :].astype(mx.float16))
+        acts = (nn.silu(layer.mlp.gate_proj(mid_norm)[0]) * layer.mlp.up_proj(mid_norm)[0]).astype(mx.float32)
+        if layer_idx in run.ablation.mute_mlp:
+            acts = mx.zeros_like(acts)
+        abs_acts = mx.abs(acts)
+        top_k_n = 8
+        top_idx = mx.argpartition(abs_acts, kth=-top_k_n)[-top_k_n:]
+        top_idx = top_idx[mx.argsort(-abs_acts[top_idx])]
+        top_vals = acts[top_idx]
+        mx.eval(head_deltas, top_idx, top_vals)
+
+        idx_list = [int(x) for x in top_idx.tolist()]
+        val_list = [float(x) for x in top_vals.tolist()]
+
+        one_hot = mx.zeros((top_k_n, self.intermediate_size), dtype=mx.float16)
+        one_hot = one_hot.at[mx.arange(top_k_n, dtype=mx.int32), mx.array(idx_list, dtype=mx.int32)].add(
+            mx.array(val_list, dtype=mx.float16)
+        )
+        neuron_deltas = layer.mlp.down_proj(one_hot).astype(mx.float32)
+
+        # Direct logit top-1 word per head & per neuron for clean labels
+        final_ref_1 = run.x_out[-1][pos : pos + 1]
+        comb = mx.concatenate([head_deltas, neuron_deltas], axis=0)
+        comb_dla = self._project_delta_dla(comb, mx.broadcast_to(final_ref_1, comb.shape))
+        top1_ids = mx.argmax(comb_dla, axis=-1)
+
+        # Exact SwiGLU gate hyperplanes for top neurons (dequantize ONLY top_k_n rows of gate_proj!)
+        gp = layer.mlp.gate_proj
+        idx_arr = mx.array(idx_list, dtype=mx.int32)
+        if hasattr(gp, "scales") and gp.scales is not None:
+            g_rows = mx.dequantize(
+                gp.weight[idx_arr],
+                gp.scales[idx_arr],
+                gp.biases[idx_arr] if getattr(gp, "biases", None) is not None else None,
+                group_size=gp.group_size,
+                bits=gp.bits,
+            ).astype(mx.float32)
+        else:
+            g_rows = gp.weight[idx_arr].astype(mx.float32)
+        w_ln = layer.post_attention_layernorm.weight.astype(mx.float32)
+        g_tilde = g_rows * w_ln[None, :]  # [top_k_n, D]
+
+        mx.eval(neuron_deltas, top1_ids, g_tilde)
+        t1_list = top1_ids.tolist()
+
+        # Heads chained head-to-tail (sorted by in-plane norm descending so biggest arrows stand out cleanly)
+        w_all_pos = run.attn_weights[layer_idx][:, pos, : pos + 1].tolist()
+        head_vecs = []
+        for h in range(self.n_heads):
+            u, w, fn, pct = proj2(head_deltas[h])
+            row_w = w_all_pos[h]
+            bt = max(range(len(row_w)), key=lambda j: row_w[j])
+            head_vecs.append(
+                {
+                    "head": h,
+                    "du": u,
+                    "dv": w,
+                    "norm": fn,
+                    "in_plane_pct": pct,
+                    "top_token": _pretty_token(self.tokenizer, int(t1_list[h])),
+                    "top_attended": run.token_texts[bt],
+                    "top_weight": round(float(row_w[bt]), 2),
+                }
+            )
+        head_vecs.sort(key=lambda x: -(x["du"] ** 2 + x["dv"] ** 2))
+
+        neuron_vecs = []
+        hyperplanes = []
+        for ki in range(top_k_n):
+            u, w, fn, pct = proj2(neuron_deltas[ki])
+            tok_lbl = _pretty_token(self.tokenizer, int(t1_list[self.n_heads + ki]))
+            neuron_vecs.append(
+                {
+                    "neuron": idx_list[ki],
+                    "activation": round(val_list[ki], 2),
+                    "du": u,
+                    "dv": w,
+                    "norm": fn,
+                    "in_plane_pct": pct,
+                    "top_token": tok_lbl,
+                }
+            )
+            gt = g_tilde[ki]
+            a_coef = float(mx.sum(gt * e1).item())
+            b_coef = float(mx.sum(gt * e2).item())
+            c_in = float(mx.sum(gt * xin).item())
+            c_mid = float(mx.sum(gt * xmid).item())
+            hyperplanes.append(
+                {
+                    "neuron": idx_list[ki],
+                    "top_token": tok_lbl,
+                    "activation": round(val_list[ki], 2),
+                    "a": round(a_coef, 4),
+                    "b": round(b_coef, 4),
+                    "c0": round(c_in, 3),
+                    "gate_in": round(c_in, 2),
+                    "gate_mid": round(c_mid, 2),
+                    "crossed": (c_in * c_mid) < 0,
+                }
+            )
+
+        # 3. Real lm_head vocabulary rays projected onto (e1, e2)
+        all_states = mx.stack([run.x_in[0][pos]] + [run.x_out[i][pos] for i in range(self.n_layers)], axis=0)
+        all_logits = self._project_normed(all_states)
+        all_top1 = mx.argmax(all_logits, axis=-1).tolist()
+        cand_ids: list[int] = []
+        if track_token_id is not None:
+            cand_ids.append(int(track_token_id))
+        # Final top-3 + current layer out top-2 + trajectory unique top-1s + prompt tokens
+        final_top3 = _topk_rows(all_logits[-1:], 3, largest=True)[0][0].tolist()
+        cur_top2 = _topk_rows(all_logits[layer_idx + 1 : layer_idx + 2], 2, largest=True)[0][0].tolist()
+        for tid in [*final_top3, *cur_top2, *all_top1, *run.token_ids]:
+            tid_i = int(tid)
+            if tid_i not in cand_ids:
+                cand_ids.append(tid_i)
+        cand_ids = cand_ids[:14]
+
+        e_vecs = self._token_embed_vecs(cand_ids)  # [M, D]
+        mx.eval(e_vecs)
+        vocab_rays = []
+        for idx_m, tid in enumerate(cand_ids):
+            ev = e_vecs[idx_m]
+            en = float(mx.sqrt(mx.sum(ev * ev)).item())
+            if en < 1e-6:
+                continue
+            ev_u = ev / en
+            u = float(mx.sum(ev_u * e1).item())
+            w = float(mx.sum(ev_u * e2).item())
+            vocab_rays.append(
+                {
+                    "id": tid,
+                    "token": _pretty_token(self.tokenizer, tid),
+                    "u": round(u, 4),
+                    "v": round(w, 4),
+                    "in_plane": round(float((u * u + w * w) ** 0.5), 3),
+                }
+            )
+
+        # 4. Full 28-Layer Trajectory Local PCA (on RMSNormed residual states so scale is uniform across L0..L27!)
+        normed_traj = self.model.model.norm(all_states.astype(mx.float16)).astype(mx.float32)  # [29, D]
+        mx.eval(normed_traj)
+        X = np.array(normed_traj.tolist(), dtype=np.float32)  # [29, D]
+        mean_x = X.mean(axis=0, keepdims=True)
+        Xc = X - mean_x
+        _, S, Vt = np.linalg.svd(Xc, full_matrices=False)
+        var_tot = float(np.sum(S * S))
+        var_pc1 = float((S[0] ** 2) / max(var_tot, 1e-8))
+        var_pc2 = float((S[1] ** 2) / max(var_tot, 1e-8))
+        pcs = Vt[:2]  # [2, D]
+        coords = Xc @ pcs.T  # [29, 2]
+
+        traj_pts = []
+        for idx_s in range(len(coords)):
+            traj_pts.append(
+                {
+                    "layer": idx_s - 1,  # -1 = Embed, 0..27 = L0..L27
+                    "label": "E" if idx_s == 0 else f"L{idx_s - 1}",
+                    "x": round(float(coords[idx_s, 0]), 3),
+                    "y": round(float(coords[idx_s, 1]), 3),
+                    "top1": _pretty_token(self.tokenizer, int(all_top1[idx_s])),
+                }
+            )
+
+        # Project vocab embeddings (unit-normalized & scaled to mean trajectory radius) into the same PCA plane
+        E_np = np.array(e_vecs.tolist(), dtype=np.float32)
+        E_unit = E_np / np.maximum(np.linalg.norm(E_np, axis=1, keepdims=True), 1e-8)
+        traj_r = float(np.mean(np.linalg.norm(coords, axis=1)))
+        E_proj = (E_unit @ pcs.T) * (traj_r * 1.15)
+        pca_tokens = [
+            {
+                "id": cand_ids[m],
+                "token": _pretty_token(self.tokenizer, cand_ids[m]),
+                "x": round(float(E_proj[m, 0]), 3),
+                "y": round(float(E_proj[m, 1]), 3),
+            }
+            for m in range(len(cand_ids))
+        ]
+
+        return {
+            "layer": layer_idx,
+            "pos": pos,
+            "plane": {
+                "x_in": [0.0, 0.0],
+                "x_mid": [round(da_norm, 3), 0.0],
+                "x_out": [round(da_norm + dm_proj1, 3), round(dm_perp_norm, 3)],
+                "da_norm": round(da_norm, 2),
+                "dm_norm": round(dm_norm, 2),
+                "angle_deg": round(angle_deg, 1),
+                "heads": head_vecs,
+                "neurons": neuron_vecs,
+                "hyperplanes": hyperplanes,
+                "vocab_rays": vocab_rays,
+            },
+            "pca": {
+                "var_pc1_pct": round(var_pc1 * 100.0, 1),
+                "var_pc2_pct": round(var_pc2 * 100.0, 1),
+                "points": traj_pts,
+                "tokens": pca_tokens,
+            },
+            "geometry_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
