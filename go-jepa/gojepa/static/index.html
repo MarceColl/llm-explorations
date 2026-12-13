@@ -368,8 +368,9 @@
 
       <div class="controls">
         <span style="font-size:12px;color:var(--muted);align-self:center;">Overlay:</span>
-        <button class="ov-btn active" data-ov="visits">MCTS Visits</button>
-        <button class="ov-btn" data-ov="priors">Policy Prior</button>
+        <button class="ov-btn active" data-ov="visits">Visits</button>
+        <button class="ov-btn" data-ov="priors">Policy</button>
+        <button class="ov-btn" data-ov="ownership">Ownership</button>
         <button class="ov-btn" data-ov="off">Off</button>
         <span style="font-size:12px;color:var(--muted);align-self:center;margin-left:auto;">Presets:</span>
         <button id="btn-puzzle-cap">2-Stone Capture</button>
@@ -413,6 +414,7 @@
       <div class="eval-bar-wrap">
         <div class="eval-labels">
           <span>Black Win Est: <strong id="win-b-pct">50.0%</strong></span>
+          <span id="score-est-label" style="color:var(--accent);font-weight:600;">Score Est: —</span>
           <span>White Win Est: <strong id="win-w-pct">50.0%</strong></span>
         </div>
         <div class="eval-bar">
@@ -435,13 +437,13 @@
       </table>
 
       <div class="pv-section-title" id="pv-title">
-        Principal Variation — boards decoded from <code>s_0 → s_1 → s_2 → s_3 → s_4 ∈ ℝ^{5×5×16}</code> via frozen read-only 3×3 linear probe:
+        Principal Variation — boards decoded from <code>s_0 → s_1 → s_2 → s_3 → s_4 ∈ ℝ^{5×5×24}</code> via frozen read-only 3×3 linear probe:
       </div>
       <div class="pv-strip" id="pv-strip"></div>
 
       <div class="notice">
-        <strong>How this works:</strong> At the root, <code>GoEncoder(board)</code> produces a spatial latent tensor <code>s_0 ∈ ℝ^{5×5×16}</code>.
-        Inside MCTS, the rules engine is never called — each branch expands via <code>s_{t+1} = GoPredictor(s_t, move)</code> and evaluates via <code>GoValuePolicyHead(s_{t+1})</code>.
+        <strong>How this works:</strong> At the root, <code>GoEncoder(board)</code> produces a spatial latent tensor <code>s_0 ∈ ℝ^{5×5×24}</code>.
+        Inside MCTS, the rules engine is never called — each branch expands via <code>s_{t+1} = GoPredictor(s_t, move, color)</code> and evaluates via <code>GoValuePolicyHead(s_{t+1})</code> (policy, winrate, score margin, territory ownership, and learned legality mask).
         The mini-boards above are decoded after the fact by a frozen 3×3 linear probe (zero training gradient into JEPA).
       </div>
     </div>
@@ -450,7 +452,7 @@
     <div class="card">
       <h2>
         <span>MuZero-Style Latent Self-Play Loop</span>
-        <button id="btn-selfplay" class="primary" style="text-transform:none;letter-spacing:0;">+ Run Self-Play Gen (160 games)</button>
+        <button id="btn-selfplay" class="primary" style="text-transform:none;letter-spacing:0;">+ Run Self-Play Gen (256 games)</button>
       </h2>
       <div id="sp-status" style="font-size:12px;color:var(--muted);margin-bottom:8px;">
         Batched 32-game Latent MCTS self-play → 8× dihedral symmetry → soft MCTS policy distillation + 4-step latent MSE.
@@ -571,7 +573,7 @@ function renderBoard() {
       const v = state.board[idx];
 
       // Overlay heat on empty cells ONLY when lastMcts matches the current board
-      if (v === 0 && mctsMatchesBoard && overlayMode !== 'off') {
+      if (v === 0 && mctsMatchesBoard && (overlayMode === 'visits' || overlayMode === 'priors')) {
         const val = overlayMode === 'visits' ? lastMcts.visits[idx] : lastMcts.priors[idx];
         const norm = overlayMode === 'visits' ? val / maxVisits : val / maxPrior;
         if (val > 0 && norm > 0.04) {
@@ -598,6 +600,18 @@ function renderBoard() {
             <circle class="hover-ghost" cx="${cx}" cy="${cy}" r="25" fill="${ghostFill}"/>
           </g>
         `);
+      }
+
+      // Ownership overlay (renders over both empty squares AND stones to show life/death!)
+      if (mctsMatchesBoard && overlayMode === 'ownership' && lastMcts.root_ownership) {
+        const ow = lastMcts.root_ownership[idx]; // +1 Black, -1 White
+        const mag = Math.min(1, Math.abs(ow));
+        if (mag > 0.12) {
+          const sz = 12 + mag * 14;
+          const col = ow > 0 ? `rgba(15, 23, 42, ${0.28 + 0.58 * mag})` : `rgba(248, 250, 252, ${0.28 + 0.58 * mag})`;
+          const border = ow > 0 ? 'rgba(56, 189, 248, 0.7)' : 'rgba(15, 23, 42, 0.5)';
+          parts.push(`<rect x="${(cx - sz / 2).toFixed(1)}" y="${(cy - sz / 2).toFixed(1)}" width="${sz.toFixed(1)}" height="${sz.toFixed(1)}" rx="3" fill="${col}" stroke="${border}" stroke-width="1.2" pointer-events="none"/>`);
+        }
       }
     }
   }
@@ -667,6 +681,11 @@ function renderMctsPanel() {
   document.getElementById('win-b-pct').textContent = `${wb}%`;
   document.getElementById('win-w-pct').textContent = `${ww}%`;
   document.getElementById('eval-fill').style.width = `${wb}%`;
+  if (typeof lastMcts.root_score_est === 'number') {
+    const sc = lastMcts.root_score_est;
+    document.getElementById('score-est-label').textContent =
+      sc >= 0 ? `Score Est: B +${sc.toFixed(1)}` : `Score Est: W +${(-sc).toFixed(1)}`;
+  }
   const moverName = lastMcts.search_mover === 1 ? 'Black' : 'White';
   const isCurrent = state && lastMcts.search_move_count === state.move_count;
   const scopeLabel = isCurrent
@@ -881,9 +900,9 @@ async function runSelfPlayGen() {
   const stEl = document.getElementById('sp-status');
   btn.disabled = true;
   setBusy(true, 'Running self-play gen…');
-  stEl.textContent = 'Playing 160 batched Latent MCTS self-play games + 8× dihedral training + 20-game arena vs Gen 0 (~25s)…';
+  stEl.textContent = 'Playing 256 batched Latent MCTS self-play games + 8× dihedral training + 20-game arena vs Gen 0 (~25s)…';
   try {
-    const res = await api('/api/selfplay', { n_games: 160, n_sims: 64, steps: 450 });
+    const res = await api('/api/selfplay', { n_games: 256, n_sims: 64, steps: 500 });
     if (!res.ok) {
       setError(res.error || 'Self-play failed');
       return;

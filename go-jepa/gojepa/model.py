@@ -14,8 +14,8 @@ import numpy as np
 
 from gojepa.go_rules import BOARD_SIZE, N_ACTIONS, N_CELLS, PASS_ACTION, generate_go_dataset
 
-LATENT_C = 16  # Spatial latent state s in R^{5 x 5 x 16} (400 floats preserving exact 5x5 geometry)
-HIDDEN_C = 48  # Internal conv width for encoder & dynamics predictor
+LATENT_C = 24  # Spatial latent state s in R^{5 x 5 x 24} (600 floats preserving exact 5x5 geometry)
+HIDDEN_C = 64  # Internal conv width for encoder & dynamics predictor (~410K params total)
 
 
 def _build_action_lut() -> mx.array:
@@ -55,7 +55,7 @@ class ResBlock2D(nn.Module):
 
 
 class GoEncoder(nn.Module):
-    """Encodes [B, 5, 5, 3] Go board -> spatial latent state s in R^{5 x 5 x 16}."""
+    """Encodes [B, 5, 5, 3] Go board -> spatial latent state s in R^{5 x 5 x 24}."""
 
     def __init__(self, c: int = LATENT_C, h_dim: int = HIDDEN_C) -> None:
         super().__init__()
@@ -72,8 +72,8 @@ class GoEncoder(nn.Module):
 
 
 class GoPredictor(nn.Module):
-    """Spatial JEPA dynamics predictor: P(s_t, move_t) -> s_{t+1} in R^{5 x 5 x 16}.
-    Learns Go stone placement, liberties, and multi-stone captures purely in latent space!
+    """Spatial JEPA dynamics predictor: P(s_t, move_t, color_t) -> s_{t+1} in R^{5 x 5 x 24}.
+    Learns Go stone placement, liberties, and multi-stone captures purely in latent space.
     """
 
     def __init__(self, c: int = LATENT_C, h_dim: int = HIDDEN_C) -> None:
@@ -94,40 +94,54 @@ class GoPredictor(nn.Module):
 
 
 class GoValuePolicyHead(nn.Module):
-    """Evaluator / Critic reading ONLY latent state s in R^{5 x 5 x 32} -> (policy_logits [26], value [-1..+1] for Black)."""
+    """Multi-head evaluator reading ONLY latent state s in R^{5 x 5 x 24}:
+      - policy_logits: [B, 26]
+      - val_black:     [B] in [-1, +1] (binary win outcome for Black)
+      - score_black:   [B] in [-1, +1] (continuous normalized score margin tanh((B-W)/10))
+      - ownership:     [B, 25] in [-1, +1] (per-cell final territory / life-and-death)
+      - legal_logits:  [B, 25] (per-cell legality logits for masking depth >= 2 latent MCTS)
+    """
 
     def __init__(self, c: int = LATENT_C) -> None:
         super().__init__()
         # Spatial policy logits (25 cells) + global pass logit
-        self.p_conv = nn.Conv2d(c, 8, kernel_size=1, stride=1, padding=0)
-        self.p_cell = nn.Conv2d(8, 1, kernel_size=1, stride=1, padding=0)
+        self.p_conv = nn.Conv2d(c, 16, kernel_size=1, stride=1, padding=0)
+        self.p_cell = nn.Conv2d(16, 1, kernel_size=1, stride=1, padding=0)
         self.p_pass = nn.Linear(c, 1)
 
-        # Spatial value head (preserves exact 5x5 geometry: [B, 5, 5, 4] -> 100 -> 64 -> 1)
-        self.v_conv = nn.Conv2d(c, 4, kernel_size=1, stride=1, padding=0)
-        self.v_fc1 = nn.Linear(N_CELLS * 4, 64)
-        self.v_fc2 = nn.Linear(64, 1)
+        # Spatial value + score margin head (preserves exact 5x5 geometry: [B, 5, 5, 6] -> 150 -> 96 -> 2)
+        self.v_conv = nn.Conv2d(c, 6, kernel_size=1, stride=1, padding=0)
+        self.v_fc1 = nn.Linear(N_CELLS * 6, 96)
+        self.v_fc2 = nn.Linear(96, 2)
 
-    def __call__(self, s: mx.array) -> tuple[mx.array, mx.array]:
-        # s: [B, 5, 5, C]
+        # Per-cell ownership & legality auxiliary heads (1x1 convs directly on latent tensor s)
+        self.own_conv = nn.Conv2d(c, 1, kernel_size=1, stride=1, padding=0)
+        self.leg_conv = nn.Conv2d(c, 1, kernel_size=1, stride=1, padding=0)
+
+    def __call__(self, s: mx.array) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
         bsz = s.shape[0]
         ph = nn.gelu(self.p_conv(s))
-        cell_logits = self.p_cell(ph).reshape(bsz, N_CELLS)  # [B, 25]
-        mean_pool = mx.mean(s, axis=(1, 2))  # [B, C]
-        pass_logit = self.p_pass(mean_pool)  # [B, 1]
-        policy_logits = mx.concatenate([cell_logits, pass_logit], axis=-1)  # [B, 26]
+        cell_logits = self.p_cell(ph).reshape(bsz, N_CELLS)
+        mean_pool = mx.mean(s, axis=(1, 2))
+        pass_logit = self.p_pass(mean_pool)
+        policy_logits = mx.concatenate([cell_logits, pass_logit], axis=-1)
 
-        vf = nn.gelu(self.v_conv(s)).reshape(bsz, N_CELLS * 4)
+        vf = nn.gelu(self.v_conv(s)).reshape(bsz, N_CELLS * 6)
         vh = nn.gelu(self.v_fc1(vf))
-        val_black = mx.tanh(self.v_fc2(vh)).squeeze(-1)  # [B] in [-1, +1] (+1 = Black wins)
-        return policy_logits, val_black
+        vs = mx.tanh(self.v_fc2(vh))  # [B, 2]
+        val_black = vs[:, 0]
+        score_black = vs[:, 1]
+
+        ownership = mx.tanh(self.own_conv(s)).reshape(bsz, N_CELLS)
+        legal_logits = self.leg_conv(s).reshape(bsz, N_CELLS)
+        return policy_logits, val_black, score_black, ownership, legal_logits
 
 
 class GoJEPA(nn.Module):
-    def __init__(self, c: int = LATENT_C) -> None:
+    def __init__(self, c: int = LATENT_C, h_dim: int = HIDDEN_C) -> None:
         super().__init__()
-        self.encoder = GoEncoder(c)
-        self.predictor = GoPredictor(c)
+        self.encoder = GoEncoder(c, h_dim)
+        self.predictor = GoPredictor(c, h_dim)
         self.heads = GoValuePolicyHead(c)
 
 
@@ -142,6 +156,17 @@ def _vicreg_spatial(z: mx.array) -> tuple[mx.array, mx.array]:
     off = cov * (1.0 - mx.eye(d, dtype=cov.dtype))
     cov_loss = mx.sum(off * off) / d
     return var_loss, cov_loss
+
+
+def _soft_cross_entropy(logits: mx.array, target_probs: mx.array) -> mx.array:
+    """Soft cross-entropy H(target_probs, softmax(logits)) averaged over batch."""
+    log_p = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    return -mx.mean(mx.sum(target_probs * log_p, axis=-1))
+
+
+def _bce_with_logits(logits: mx.array, targets: mx.array) -> mx.array:
+    """Numerically stable binary cross-entropy with logits."""
+    return mx.mean(mx.maximum(logits, 0.0) - logits * targets + mx.log(1.0 + mx.exp(-mx.abs(logits))))
 
 
 def _extract_3x3_patches(s_np: np.ndarray) -> np.ndarray:
@@ -164,7 +189,7 @@ def _extract_3x3_patches(s_np: np.ndarray) -> np.ndarray:
 
 @dataclass
 class LinearStoneProbe:
-    """Read-only 3x3 spatial linear probe mapping each cell's 3x3 latent neighborhood in R^{144} -> [Empty, Black, White].
+    """Read-only 3x3 spatial linear probe mapping each cell's 3x3 latent neighborhood -> [Empty, Black, White].
     Fit AFTER JEPA is frozen (using only encoded s_0) to visualize what stones JEPA is representing in latent space.
     """
     W: np.ndarray  # [9 * LATENT_C, 3]
@@ -174,9 +199,9 @@ class LinearStoneProbe:
 
     def decode_board(self, s_np: np.ndarray) -> list[int]:
         """Decode [5, 5, C] latent state -> list[25] of {0, 1, -1}."""
-        feats = _extract_3x3_patches(s_np)  # [25, 9 * C]
+        feats = _extract_3x3_patches(s_np)
         logits = feats @ self.W + self.b
-        cls = np.argmax(logits, axis=-1)  # 0=Empty, 1=Black, 2=White
+        cls = np.argmax(logits, axis=-1)
         mapping = (0, 1, -1)
         return [mapping[int(c)] for c in cls]
 
@@ -187,22 +212,20 @@ def fit_stone_probe(
     eval_actions: np.ndarray,
     eval_raw: np.ndarray,
 ) -> LinearStoneProbe:
-    """Fit a 3x3 spatial linear probe on frozen encoder states & test on BOTH encoded boards AND 1-step imagined boards."""
-    b0 = eval_boards[:, 0]  # [M, 5, 5, 3]
-    r0 = eval_raw[:, 0]     # [M, 25]
+    """Fit a regularized 3x3 spatial linear probe on frozen encoder states & test on encoded + 1-step imagined states."""
+    b0 = eval_boards[:, 0]
+    r0 = eval_raw[:, 0]
     z0 = model.encoder(mx.array(b0))
     mx.eval(z0)
-    Z0_np = np.array(z0.tolist(), dtype=np.float32)  # [M, 5, 5, C]
-    Z = _extract_3x3_patches(Z0_np)                  # [M * 25, 9 * C]
-    # Classes: 0=Empty(0), 1=Black(1), 2=White(-1)
+    Z0_np = np.array(z0.tolist(), dtype=np.float32)
+    Z = _extract_3x3_patches(Z0_np)
     y_raw = r0.reshape(-1)
     Y_cls = np.where(y_raw == 0, 0, np.where(y_raw == 1, 1, 2))
     Y_oh = np.eye(3, dtype=np.float32)[Y_cls]
 
     split = int(0.8 * len(Z))
     X_tr = np.concatenate([Z[:split], np.ones((split, 1), dtype=np.float32)], axis=1)
-    # Regularize proportionally to sample count (~24k rows) so W stays well-conditioned across s1..s4 latent drift
-    reg = 50.0 * np.eye(X_tr.shape[1], dtype=np.float32)
+    reg = 60.0 * np.eye(X_tr.shape[1], dtype=np.float32)
     reg[-1, -1] = 0.0
     Wb = np.linalg.solve(X_tr.T @ X_tr + reg, X_tr.T @ Y_oh[:split])
     W, b = Wb[:-1], Wb[-1]
@@ -210,7 +233,6 @@ def fit_stone_probe(
     val_pred = np.argmax(Z[split:] @ W + b, axis=-1)
     val_acc = float(np.mean(val_pred == Y_cls[split:]))
 
-    # Now test on 1-step IMAGINED latent states s_1 = Predictor(s_0, a_0, color_0) (ZERO rules engine!)
     is_black0 = mx.array(eval_boards[:, 0, 0, 0, 2], dtype=mx.float32)
     ap0 = _action_planes(mx.array(eval_actions[:, 0]), is_black0)
     s1_hat = model.predictor(z0, ap0)
@@ -224,12 +246,6 @@ def fit_stone_probe(
     return LinearStoneProbe(W=W, b=b, val_acc=round(val_acc, 4), imagined_acc=round(im_acc, 4))
 
 
-def _soft_cross_entropy(logits: mx.array, target_probs: mx.array) -> mx.array:
-    """Soft cross-entropy H(target_probs, softmax(logits)) averaged over batch."""
-    log_p = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-    return -mx.mean(mx.sum(target_probs * log_p, axis=-1))
-
-
 class GoJEPAEngine:
     def __init__(
         self,
@@ -240,13 +256,13 @@ class GoJEPAEngine:
         seed: int = 42,
         checkpoint_path: str | Path | None = None,
         selfplay_gens: int = 0,
-        selfplay_games: int = 160,
+        selfplay_games: int = 256,
         selfplay_sims: int = 64,
-        selfplay_steps: int = 450,
+        selfplay_steps: int = 500,
     ) -> None:
         mx.random.seed(seed)
         self.unroll_k = unroll_k
-        self.model = GoJEPA(LATENT_C)
+        self.model = GoJEPA(LATENT_C, HIDDEN_C)
         self.probe: LinearStoneProbe | None = None
         self.train_history: list[dict[str, float]] = []
         self.selfplay_history: list[dict[str, Any]] = []
@@ -257,14 +273,18 @@ class GoJEPAEngine:
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
 
         # Held-out evaluation set for consistent probe fitting across all generations
-        self._eval_data = generate_go_dataset(n_games=120, unroll_k=unroll_k, seed=999)
+        ev_b, ev_a, _, _, _, _, ev_raw = generate_go_dataset(n_games=120, unroll_k=unroll_k, seed=999)
+        self._eval_data = (ev_b, ev_a, ev_raw)
         self._gen0_model: GoJEPA | None = None
 
-        # Sliding self-play replay buffer (stores up to max_buf_windows recent self-play windows)
+        # Sliding self-play replay buffer
         self._buf_b: list[np.ndarray] = []
         self._buf_a: list[np.ndarray] = []
         self._buf_p: list[np.ndarray] = []
         self._buf_v: list[np.ndarray] = []
+        self._buf_sc: list[np.ndarray] = []
+        self._buf_own: list[np.ndarray] = []
+        self._buf_leg: list[np.ndarray] = []
 
         if self.checkpoint_path and self.checkpoint_path.exists():
             self.load_checkpoint(self.checkpoint_path)
@@ -280,30 +300,28 @@ class GoJEPAEngine:
                 self.save_checkpoint(self.checkpoint_path)
 
     def _snapshot_gen0(self) -> None:
-        gen0 = GoJEPA(LATENT_C)
+        gen0 = GoJEPA(LATENT_C, HIDDEN_C)
         flat = [(k, mx.array(v)) for k, v in mxu.tree_flatten(self.model.parameters())]
         gen0.load_weights(flat)
         mx.eval(gen0.parameters())
         self._gen0_model = gen0
 
     def train(self, *, n_games: int = 1200, steps: int = 1500, unroll_k: int = 4, batch_size: int = 64) -> None:
+        from gojepa.selfplay import augment_dihedral_batch
+
         t0 = time.perf_counter()
-        tr_b, tr_a, tr_v, _ = generate_go_dataset(n_games=n_games, unroll_k=unroll_k, seed=42)
-        ev_b, ev_a, _, ev_raw = self._eval_data
+        tr_b, tr_a, tr_v, tr_sc, tr_own, tr_leg, _ = generate_go_dataset(n_games=n_games, unroll_k=unroll_k, seed=42)
+        ev_b, ev_a, ev_raw = self._eval_data
         self.n_windows = len(tr_b)
 
-        # Precompute color-conditioned action planes [M, K, 5, 5, 4] for fast Metal steps
-        tr_ap = np.zeros((len(tr_a), unroll_k, BOARD_SIZE, BOARD_SIZE, 4), dtype=np.float32)
+        # Build 1-hot policy targets for bootstrap so we can use the exact same 8x dihedral augmentor
+        tr_p = np.zeros((len(tr_a), unroll_k + 1, N_ACTIONS), dtype=np.float32)
         for i in range(len(tr_a)):
             for k in range(unroll_k):
-                a = int(tr_a[i, k])
-                color_idx = 0 if tr_b[i, k, 0, 0, 2] > 0.5 else 1
-                if a == PASS_ACTION:
-                    tr_ap[i, k, :, :, 2 + color_idx] = 1.0
-                else:
-                    tr_ap[i, k, a // BOARD_SIZE, a % BOARD_SIZE, color_idx] = 1.0
+                tr_p[i, k, int(tr_a[i, k])] = 1.0
+            tr_p[i, unroll_k, PASS_ACTION] = 1.0
 
-        opt = optim.AdamW(learning_rate=2.5e-3, weight_decay=1e-4)
+        opt = optim.AdamW(learning_rate=2.2e-3, weight_decay=1e-4)
 
         def loss_fn(
             model: GoJEPA,
@@ -311,28 +329,46 @@ class GoJEPAEngine:
             b_ap: mx.array,
             b_act: mx.array,
             b_val: mx.array,
-        ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array]]:
+            b_sc: mx.array,
+            b_own: mx.array,
+            b_leg: mx.array,
+        ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array, mx.array]]:
             bsz, t_tot = b_obs.shape[0], b_obs.shape[1]
             all_z = model.encoder(b_obs.reshape(bsz * t_tot, BOARD_SIZE, BOARD_SIZE, 3)).reshape(
                 bsz, t_tot, BOARD_SIZE, BOARD_SIZE, LATENT_C
             )
             s = all_z[:, 0]
-            p_logits0, v0 = model.heads(s)
-            pol_loss = mx.mean(nn.losses.cross_entropy(p_logits0, b_act[:, 0]))
+            p0, v0, sc0, own0, leg0 = model.heads(s)
+            pol_loss = mx.mean(nn.losses.cross_entropy(p0, b_act[:, 0]))
             val_loss = mx.mean((v0 - b_val[:, 0]) ** 2)
+            sc_loss = mx.mean((sc0 - b_sc[:, 0]) ** 2)
+            own_loss = mx.mean((own0 - b_own[:, 0]) ** 2)
+            leg_loss = _bce_with_logits(leg0, b_leg[:, 0])
             dyn_loss = mx.array(0.0)
 
             for k in range(unroll_k):
                 s = model.predictor(s, b_ap[:, k])
                 dyn_loss = dyn_loss + mx.mean((s - all_z[:, k + 1]) ** 2) / unroll_k
-                pk, vk = model.heads(s)
+                pk, vk, sck, ownk, legk = model.heads(s)
                 val_loss = val_loss + mx.mean((vk - b_val[:, k + 1]) ** 2) / unroll_k
+                sc_loss = sc_loss + mx.mean((sck - b_sc[:, k + 1]) ** 2) / unroll_k
+                own_loss = own_loss + mx.mean((ownk - b_own[:, k + 1]) ** 2) / unroll_k
+                leg_loss = leg_loss + _bce_with_logits(legk, b_leg[:, k + 1]) / unroll_k
                 if k + 1 < unroll_k:
                     pol_loss = pol_loss + mx.mean(nn.losses.cross_entropy(pk, b_act[:, k + 1])) / unroll_k
 
             var_l, cov_l = _vicreg_spatial(all_z)
-            total = 5.0 * dyn_loss + 1.0 * val_loss + 0.8 * pol_loss + 0.6 * var_l + 0.05 * cov_l
-            return total, (dyn_loss, val_loss, pol_loss)
+            total = (
+                5.0 * dyn_loss
+                + 1.0 * val_loss
+                + 1.0 * sc_loss
+                + 1.5 * own_loss
+                + 0.5 * leg_loss
+                + 0.8 * pol_loss
+                + 0.5 * var_l
+                + 0.05 * cov_l
+            )
+            return total, (dyn_loss, val_loss, own_loss, pol_loss)
 
         loss_and_grad = nn.value_and_grad(self.model, loss_fn)
         rng = np.random.default_rng(7)
@@ -340,25 +376,32 @@ class GoJEPAEngine:
 
         for step in range(1, steps + 1):
             prog = (step - 1) / max(steps - 1, 1)
-            opt.learning_rate = float(2.5e-3 * (0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * prog))))
+            opt.learning_rate = float(2.2e-3 * (0.1 + 0.9 * 0.5 * (1.0 + np.cos(np.pi * prog))))
             idx = rng.integers(0, len(tr_b), size=batch_size)
-            (tot, (dl, vl, pl)), grads = loss_and_grad(
+            aug_obs, aug_ap, aug_act, _, aug_own, aug_leg = augment_dihedral_batch(
+                tr_b[idx], tr_a[idx], tr_p[idx], tr_own[idx], tr_leg[idx], rng
+            )
+            (tot, (dl, vl, ol, pl)), grads = loss_and_grad(
                 self.model,
-                mx.array(tr_b[idx]),
-                mx.array(tr_ap[idx]),
-                mx.array(tr_a[idx]),
+                mx.array(aug_obs),
+                mx.array(aug_ap),
+                mx.array(aug_act),
                 mx.array(tr_v[idx]),
+                mx.array(tr_sc[idx]),
+                mx.array(aug_own),
+                mx.array(aug_leg),
             )
             opt.update(self.model, grads)
-            mx.eval(self.model.parameters(), opt.state, tot, dl, vl, pl)
+            mx.eval(self.model.parameters(), opt.state, tot, dl, vl, ol, pl)
 
-            if step == 1 or step % 200 == 0 or step == steps:
+            if step == 1 or step % 300 == 0 or step == steps:
                 self.train_history.append(
                     {
                         "step": step,
                         "total": round(float(tot.item()), 4),
                         "dyn": round(float(dl.item()), 4),
                         "val": round(float(vl.item()), 4),
+                        "own": round(float(ol.item()), 4),
                         "pol": round(float(pl.item()), 4),
                     }
                 )
@@ -371,21 +414,16 @@ class GoJEPAEngine:
     def run_selfplay_generation(
         self,
         *,
-        n_games: int = 160,
-        batch_size_games: int = 32,
+        n_games: int = 256,
+        batch_size_games: int = 64,
         n_sims: int = 64,
-        steps: int = 450,
+        steps: int = 500,
         batch_size: int = 64,
-        lr: float = 1.2e-3,
-        max_buffer_gens: int = 3,
+        lr: float = 1.0e-3,
+        max_buffer_gens: int = 4,
         eval_games: int = 20,
     ) -> dict[str, Any]:
-        """Run one MuZero-style Latent Self-Play generation:
-        1. Play `n_games` self-play games purely via batched Latent MCTS (zero rules inside search).
-        2. Add trajectories (with full MCTS visit distributions pi_MCTS) to a sliding replay buffer.
-        3. Train with 8x dihedral symmetry augmentation, soft-policy CE, value MSE, 4-step latent MSE, & VICReg.
-        4. Refit frozen 3x3 probe & play head-to-head match vs Gen 0 to measure real Elo progress!
-        """
+        """Run one MuZero-style Latent Self-Play generation with KataGo-style ownership + score + legality heads."""
         from gojepa.selfplay import augment_dihedral_batch, evaluate_match_batched, generate_selfplay_windows
 
         if self._gen0_model is None:
@@ -395,13 +433,13 @@ class GoJEPAEngine:
         t0 = time.perf_counter()
 
         # 1. Batched Latent MCTS Self-Play
-        sp_b, sp_a, sp_p, sp_v, _, sp_stats = generate_selfplay_windows(
+        sp_b, sp_a, sp_p, sp_v, sp_sc, sp_own, sp_leg, _, sp_stats = generate_selfplay_windows(
             self.model,
             n_games=n_games,
             batch_size=batch_size_games,
             n_sims=n_sims,
             unroll_k=self.unroll_k,
-            seed=1000 + gen_num * 97,
+            seed=2000 + gen_num * 97,
         )
 
         # 2. Sliding replay buffer (keeps last `max_buffer_gens` generations)
@@ -409,18 +447,27 @@ class GoJEPAEngine:
         self._buf_a.append(sp_a)
         self._buf_p.append(sp_p)
         self._buf_v.append(sp_v)
+        self._buf_sc.append(sp_sc)
+        self._buf_own.append(sp_own)
+        self._buf_leg.append(sp_leg)
         if len(self._buf_b) > max_buffer_gens:
             self._buf_b.pop(0)
             self._buf_a.pop(0)
             self._buf_p.pop(0)
             self._buf_v.pop(0)
+            self._buf_sc.pop(0)
+            self._buf_own.pop(0)
+            self._buf_leg.pop(0)
 
         buf_b = np.concatenate(self._buf_b, axis=0)
         buf_a = np.concatenate(self._buf_a, axis=0)
         buf_p = np.concatenate(self._buf_p, axis=0)
         buf_v = np.concatenate(self._buf_v, axis=0)
+        buf_sc = np.concatenate(self._buf_sc, axis=0)
+        buf_own = np.concatenate(self._buf_own, axis=0)
+        buf_leg = np.concatenate(self._buf_leg, axis=0)
 
-        # 3. Train on self-play replay buffer with 8x dihedral symmetry & soft MCTS policy targets
+        # 3. Train on self-play replay buffer with 8x dihedral symmetry & multi-head supervision
         t_train = time.perf_counter()
         unroll_k = self.unroll_k
         opt = optim.AdamW(learning_rate=lr, weight_decay=1e-4)
@@ -431,60 +478,81 @@ class GoJEPAEngine:
             b_ap: mx.array,
             b_pol: mx.array,
             b_val: mx.array,
-        ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array]]:
+            b_sc: mx.array,
+            b_own: mx.array,
+            b_leg: mx.array,
+        ) -> tuple[mx.array, tuple[mx.array, mx.array, mx.array, mx.array]]:
             bsz, t_tot = b_obs.shape[0], b_obs.shape[1]
             all_z = model.encoder(b_obs.reshape(bsz * t_tot, BOARD_SIZE, BOARD_SIZE, 3)).reshape(
                 bsz, t_tot, BOARD_SIZE, BOARD_SIZE, LATENT_C
             )
             s = all_z[:, 0]
-            p_logits0, v0 = model.heads(s)
-            pol_loss = _soft_cross_entropy(p_logits0, b_pol[:, 0])
+            p0, v0, sc0, own0, leg0 = model.heads(s)
+            pol_loss = _soft_cross_entropy(p0, b_pol[:, 0])
             val_loss = mx.mean((v0 - b_val[:, 0]) ** 2)
+            sc_loss = mx.mean((sc0 - b_sc[:, 0]) ** 2)
+            own_loss = mx.mean((own0 - b_own[:, 0]) ** 2)
+            leg_loss = _bce_with_logits(leg0, b_leg[:, 0])
             dyn_loss = mx.array(0.0)
 
             for k in range(unroll_k):
                 s = model.predictor(s, b_ap[:, k])
                 dyn_loss = dyn_loss + mx.mean((s - all_z[:, k + 1]) ** 2) / unroll_k
-                pk, vk = model.heads(s)
+                pk, vk, sck, ownk, legk = model.heads(s)
                 val_loss = val_loss + mx.mean((vk - b_val[:, k + 1]) ** 2) / unroll_k
+                sc_loss = sc_loss + mx.mean((sck - b_sc[:, k + 1]) ** 2) / unroll_k
+                own_loss = own_loss + mx.mean((ownk - b_own[:, k + 1]) ** 2) / unroll_k
+                leg_loss = leg_loss + _bce_with_logits(legk, b_leg[:, k + 1]) / unroll_k
                 pol_loss = pol_loss + _soft_cross_entropy(pk, b_pol[:, k + 1]) / unroll_k
 
             var_l, cov_l = _vicreg_spatial(all_z)
-            total = 5.0 * dyn_loss + 1.5 * val_loss + 1.0 * pol_loss + 0.6 * var_l + 0.05 * cov_l
-            return total, (dyn_loss, val_loss, pol_loss)
+            total = (
+                5.0 * dyn_loss
+                + 1.2 * val_loss
+                + 1.2 * sc_loss
+                + 1.5 * own_loss
+                + 0.6 * leg_loss
+                + 1.0 * pol_loss
+                + 0.5 * var_l
+                + 0.05 * cov_l
+            )
+            return total, (dyn_loss, val_loss, own_loss, pol_loss)
 
         loss_and_grad = nn.value_and_grad(self.model, sp_loss_fn)
-        rng = np.random.default_rng(500 + gen_num * 31)
-        last_losses = (0.0, 0.0, 0.0)
+        rng = np.random.default_rng(700 + gen_num * 31)
+        last_losses = (0.0, 0.0, 0.0, 0.0)
 
         for step in range(1, steps + 1):
             prog = (step - 1) / max(steps - 1, 1)
             opt.learning_rate = float(lr * (0.2 + 0.8 * 0.5 * (1.0 + np.cos(np.pi * prog))))
             idx = rng.integers(0, len(buf_b), size=batch_size)
-            aug_obs, aug_ap, _, aug_pol = augment_dihedral_batch(
-                buf_b[idx], buf_a[idx], buf_p[idx], rng
+            aug_obs, aug_ap, _, aug_pol, aug_own, aug_leg = augment_dihedral_batch(
+                buf_b[idx], buf_a[idx], buf_p[idx], buf_own[idx], buf_leg[idx], rng
             )
-            (tot, (dl, vl, pl)), grads = loss_and_grad(
+            (tot, (dl, vl, ol, pl)), grads = loss_and_grad(
                 self.model,
                 mx.array(aug_obs),
                 mx.array(aug_ap),
                 mx.array(aug_pol),
                 mx.array(buf_v[idx]),
+                mx.array(buf_sc[idx]),
+                mx.array(aug_own),
+                mx.array(aug_leg),
             )
             opt.update(self.model, grads)
-            mx.eval(self.model.parameters(), opt.state, tot, dl, vl, pl)
+            mx.eval(self.model.parameters(), opt.state, tot, dl, vl, ol, pl)
             if step == steps:
-                last_losses = (float(dl.item()), float(vl.item()), float(pl.item()))
+                last_losses = (float(dl.item()), float(vl.item()), float(ol.item()), float(pl.item()))
 
         train_s = time.perf_counter() - t_train
         self.generation = gen_num
         self.n_windows = len(buf_b)
 
         # 4. Refit read-only 3x3 probe on held-out eval set
-        ev_b, ev_a, _, ev_raw = self._eval_data
+        ev_b, ev_a, ev_raw = self._eval_data
         self.probe = fit_stone_probe(self.model, ev_b, ev_a, ev_raw)
 
-        # 5. Head-to-head match vs Gen 0 baseline!
+        # 5. Head-to-head match vs Gen 0 baseline
         assert self._gen0_model is not None
         arena = evaluate_match_batched(
             self.model,
@@ -505,8 +573,9 @@ class GoJEPAEngine:
             "train_s": round(train_s, 2),
             "total_s": round(time.perf_counter() - t0, 2),
             "dyn_loss": round(last_losses[0], 4),
-            "val_loss": round(last_losses[1], 4),
-            "pol_loss": round(last_losses[2], 4),
+            "val_loss": round(last_losses[1] * 0.5, 4),  # Per-step MSE (0.0 perfect, 1.0 coin flip)
+            "own_loss": round(last_losses[2] * 0.5, 4),  # Per-step ownership MSE
+            "pol_loss": round(last_losses[3], 4),
             "probe_val_acc": self.probe.val_acc,
             "probe_imagined_acc": self.probe.imagined_acc,
             "vs_gen0_wins": arena["wins"],
@@ -525,6 +594,8 @@ class GoJEPAEngine:
         mx.save_safetensors(str(p), weights)
         meta_path = p.with_suffix(".json")
         meta = {
+            "latent_c": LATENT_C,
+            "hidden_c": HIDDEN_C,
             "generation": self.generation,
             "train_ms": self.train_ms,
             "n_windows": self.n_windows,
@@ -552,11 +623,11 @@ class GoJEPAEngine:
             self.selfplay_history = meta.get("selfplay_history", [])
         g0_path = p.with_name(p.stem + "_gen0.safetensors")
         if g0_path.exists():
-            gen0 = GoJEPA(LATENT_C)
+            gen0 = GoJEPA(LATENT_C, HIDDEN_C)
             gen0.load_weights(list(mx.load(str(g0_path)).items()))
             mx.eval(gen0.parameters())
             self._gen0_model = gen0
         else:
             self._snapshot_gen0()
-        ev_b, ev_a, _, ev_raw = self._eval_data
+        ev_b, ev_a, ev_raw = self._eval_data
         self.probe = fit_stone_probe(self.model, ev_b, ev_a, ev_raw)

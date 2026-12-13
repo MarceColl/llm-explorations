@@ -24,7 +24,7 @@ from gojepa.mcts import run_latent_mcts
 from gojepa.model import LATENT_C, GoJEPAEngine
 
 STATIC_DIR = Path(__file__).parent / "static"
-DEFAULT_CHECKPOINT = Path.home() / ".cache" / "go-jepa" / "go_jepa_selfplay.safetensors"
+DEFAULT_CHECKPOINT = Path.home() / ".cache" / "go-jepa" / "go_jepa_v2_selfplay.safetensors"
 
 
 def _info_payload(engine: GoJEPAEngine) -> dict[str, Any]:

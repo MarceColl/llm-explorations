@@ -133,11 +133,31 @@ def legal_actions(state: GoState) -> list[int]:
     return out
 
 
-def score_chinese(state: GoState) -> tuple[float, float, float]:
-    """Tromp-Taylor / Chinese area score: returns (black_score, white_score_with_komi, black_minus_white)."""
+def legal_cell_mask(state: GoState) -> np.ndarray:
+    """Return [25] float32 mask: 1.0 if intersection is a legal move for state.to_play, else 0.0."""
+    mask = np.zeros((N_CELLS,), dtype=np.float32)
+    for a in range(N_CELLS):
+        if state.board[a] == EMPTY and a != state.ko_point and apply_move(state, a) is not None:
+            mask[a] = 1.0
+    return mask
+
+
+def ownership_and_score_chinese(state: GoState) -> tuple[float, float, float, np.ndarray]:
+    """Tromp-Taylor / Chinese area score + per-cell ownership map [25] in {-1.0, 0.0, +1.0}.
+    Returns (black_score, white_score_with_komi, black_minus_white, ownership[25]).
+    """
     b = list(state.board)
-    black_pts = sum(1 for v in b if v == BLACK)
-    white_pts = sum(1 for v in b if v == WHITE)
+    own = np.zeros((N_CELLS,), dtype=np.float32)
+    black_pts = 0
+    white_pts = 0
+    for idx, v in enumerate(b):
+        if v == BLACK:
+            own[idx] = 1.0
+            black_pts += 1
+        elif v == WHITE:
+            own[idx] = -1.0
+            white_pts += 1
+
     visited: set[int] = set()
     for idx in range(N_CELLS):
         if b[idx] != EMPTY or idx in visited:
@@ -157,16 +177,30 @@ def score_chinese(state: GoState) -> tuple[float, float, float]:
         visited.update(region)
         if borders == {BLACK}:
             black_pts += len(region)
+            for p in region:
+                own[p] = 1.0
         elif borders == {WHITE}:
             white_pts += len(region)
+            for p in region:
+                own[p] = -1.0
     w_total = white_pts + KOMI
-    return float(black_pts), float(w_total), float(black_pts - w_total)
+    return float(black_pts), float(w_total), float(black_pts - w_total), own
 
 
-def _is_true_eye(board: list[int], idx: int, color: int) -> bool:
+def score_chinese(state: GoState) -> tuple[float, float, float]:
+    """Tromp-Taylor / Chinese area score: returns (black_score, white_score_with_komi, black_minus_white)."""
+    bs, ws, diff, _ = ownership_and_score_chinese(state)
+    return bs, ws, diff
+
+
+def is_true_eye(board: tuple[int, ...] | list[int], idx: int, color: int) -> bool:
     if board[idx] != EMPTY:
         return False
     return all(board[nb] == color for nb in _NEIGHBORS[idx])
+
+
+def _is_true_eye(board: list[int], idx: int, color: int) -> bool:
+    return is_true_eye(board, idx, color)
 
 
 def tactical_policy(state: GoState, rng: np.random.Generator, *, eps: float = 0.15) -> int:
@@ -241,27 +275,34 @@ def generate_go_dataset(
     unroll_k: int = 4,
     *,
     seed: int = 42,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Generate training trajectories from tactical 5x5 Go games.
     Returns arrays of windows of length K+1:
-      boards:  [M, K+1, 5, 5, 3]  board planes at t..t+K
-      actions: [M, K]             int32 move played at t..t+K-1
-      values:  [M, K+1]           float32 game outcome (+1 if Black won, -1 if White won)
-      boards_raw: [M, K+1, 25]    int8 raw board stones (ONLY for frozen read-only stone probe!)
+      boards:     [M, K+1, 5, 5, 3]  board planes at t..t+K
+      actions:    [M, K]             int32 move played at t..t+K-1
+      values:     [M, K+1]           float32 game outcome (+1 if Black won, -1 if White won)
+      scores:     [M, K+1]           float32 normalized score margin tanh((B - W) / 10.0)
+      ownership:  [M, K+1, 25]       float32 final Chinese ownership map in {-1, 0, +1}
+      legals:     [M, K+1, 25]       float32 per-cell legality mask at t..t+K
+      boards_raw: [M, K+1, 25]       int8 raw board stones (ONLY for frozen read-only stone probe!)
     """
     rng = np.random.default_rng(seed)
     win_boards: list[np.ndarray] = []
     win_actions: list[np.ndarray] = []
     win_values: list[np.ndarray] = []
+    win_scores: list[np.ndarray] = []
+    win_own: list[np.ndarray] = []
+    win_legals: list[np.ndarray] = []
     win_raw: list[np.ndarray] = []
 
     for g in range(n_games):
         st = GoState.empty()
         ep_planes: list[np.ndarray] = [st.to_planes()]
         ep_raw: list[np.ndarray] = [np.array(st.board, dtype=np.int8)]
+        ep_legals: list[np.ndarray] = [legal_cell_mask(st)]
         ep_acts: list[int] = []
-        # Mix strong tactical play (eps=0.10) with exploratory play (eps=0.30)
+        # Mix strong tactical play (eps=0.08) with exploratory play (eps=0.28)
         eps = 0.08 if (g % 2 == 0) else 0.28
         while not st.is_over():
             act = tactical_policy(st, rng, eps=eps)
@@ -274,11 +315,12 @@ def generate_go_dataset(
             ep_acts.append(act)
             ep_planes.append(st.to_planes())
             ep_raw.append(np.array(st.board, dtype=np.int8))
+            ep_legals.append(legal_cell_mask(st))
 
-        _, _, diff = score_chinese(st)
-        outcome = 1.0 if diff > 0 else -1.0  # +1 = Black wins, -1 = White wins
+        _, _, diff, own = ownership_and_score_chinese(st)
+        outcome = 1.0 if diff > 0 else -1.0
+        score_norm = float(np.tanh(diff / 10.0))
 
-        # Sample up to 10 starting offsets per game so dataset stays compact & diverse
         max_start = len(ep_acts) - unroll_k
         if max_start < 0:
             continue
@@ -288,11 +330,17 @@ def generate_go_dataset(
             win_boards.append(np.stack(ep_planes[si : si + unroll_k + 1], axis=0))
             win_actions.append(np.array(ep_acts[si : si + unroll_k], dtype=np.int32))
             win_values.append(np.full((unroll_k + 1,), outcome, dtype=np.float32))
+            win_scores.append(np.full((unroll_k + 1,), score_norm, dtype=np.float32))
+            win_own.append(np.broadcast_to(own[None, :], (unroll_k + 1, N_CELLS)).copy())
+            win_legals.append(np.stack(ep_legals[si : si + unroll_k + 1], axis=0))
             win_raw.append(np.stack(ep_raw[si : si + unroll_k + 1], axis=0))
 
     return (
         np.stack(win_boards, axis=0),
         np.stack(win_actions, axis=0),
         np.stack(win_values, axis=0),
+        np.stack(win_scores, axis=0),
+        np.stack(win_own, axis=0),
+        np.stack(win_legals, axis=0),
         np.stack(win_raw, axis=0),
     )
