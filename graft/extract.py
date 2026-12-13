@@ -252,6 +252,10 @@ def format_highlighted_excerpt(excerpt: str, answer: str, *, ansi: bool = True) 
     return f"{before}{yellow}{highlighted_sent}{reset}{after}"
 
 
+def _norm_compare(text: str) -> str:
+    return " ".join(re.sub(r"[^\w\s$%.,/-]+", "", text.lower()).split()).strip(" .,:;")
+
+
 def format_repl_answer(
     f: FieldExtraction,
     *,
@@ -261,6 +265,8 @@ def format_repl_answer(
     """Format a FieldExtraction for interactive terminal REPL display."""
     red = "\033[1;31m" if ansi else ""
     red_bg = "\033[1;97;41m" if ansi else ""
+    yellow = "\033[1;33m" if ansi else ""
+    yellow_bg = "\033[1;30;43m" if ansi else ""
     purple = "\033[35m" if ansi else ""
     cyan = "\033[1;36m" if ansi else ""
     bold = "\033[1m" if ansi else ""
@@ -302,12 +308,52 @@ def format_repl_answer(
             f"search+rerank={f.read_ms:.1f}ms, mlx={f.gen_ms:.0f}ms, ctx={f.ctx_tokens} toks)"
         )
 
+    if not f.options:
+        return "\n".join(lines)
+
+    primary_cite = f.citations[0] if f.citations else f.options[0].citation
+    primary = next((o for o in f.options if o.citation == primary_cite), f.options[0])
+    primary_norm = _norm_compare(primary.raw_text)
+
+    if primary.excerpt:
+        rendered = format_highlighted_excerpt(primary.excerpt, primary.raw_text, ansi=ansi)
+        lines.append(f"   {dim}--- {primary.citation} ---{reset}")
+        for line in rendered.splitlines():
+            lines.append(f"   {dim}|{reset} {line}")
+
+    corroborating: list[str] = []
+    differing: list[ExtractionOption] = []
+    seen_cites = {primary.citation}
     for opt in f.options:
-        if opt.excerpt:
-            rendered = format_highlighted_excerpt(opt.excerpt, opt.raw_text, ansi=ansi)
-            lines.append(f"   {dim}--- {opt.citation} ---{reset}")
-            for line in rendered.splitlines():
-                lines.append(f"   {dim}|{reset} {line}")
+        if opt.citation in seen_cites:
+            continue
+        seen_cites.add(opt.citation)
+        if _norm_compare(opt.raw_text) == primary_norm:
+            corroborating.append(opt.citation)
+        elif opt.read_prob >= 0.50:
+            differing.append(opt)
+
+    if corroborating:
+        lines.append(f"   {dim}Corroborated by {', '.join(corroborating)}{reset}")
+
+    if differing:
+        tag_text = (
+            f" ALSO CITED · conflict {f.conflict_prob * 100:.0f}% "
+            if f.conflict_prob >= 0.15
+            else " ALSO CITED "
+        )
+        badge = f"{yellow_bg}{tag_text}{reset}" if ansi else f"[{tag_text.strip()}]"
+        for opt in differing:
+            lines.append("")
+            lines.append(
+                f"   {badge} {yellow}{opt.citation}{reset} → {bold}{opt.raw_text}{reset} "
+                f"{dim}(conf {opt.read_prob * 100:.0f}%){reset}"
+            )
+            if opt.excerpt:
+                rendered = format_highlighted_excerpt(opt.excerpt, opt.raw_text, ansi=ansi)
+                for line in rendered.splitlines():
+                    lines.append(f"   {dim}|{reset} {line}")
+
     return "\n".join(lines)
 
 

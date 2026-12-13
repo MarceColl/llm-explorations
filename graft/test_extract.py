@@ -216,6 +216,22 @@ class TestExtractParsers(unittest.TestCase):
             os.utime(b, (2000, 2000))
             self.assertEqual(discover_adapter(search_dirs=(root,)), b)
 
+    def test_repl_also_cited_and_corroboration(self) -> None:
+        from graft.extract import ExtractionOption, format_repl_answer
+
+        opts = (
+            ExtractionOption(99.99, "99.99%", "[02_SOW.md:5-10]", "ok", 0.4, 0.99, 0.95, "Minimum monthly uptime is 99.99%."),
+            ExtractionOption(99.95, "99.95%", "[01_MSA.md:1-6]", "ok", 0.2, 0.98, 0.94, "Minimum monthly uptime is 99.95%."),
+            ExtractionOption(99.99, "99.99%", "[03_Summary.md:1-3]", "ok", 0.1, 0.95, 0.90, "Uptime is 99.99%."),
+        )
+        f = FieldExtraction(
+            "sla", 99.99, "[02_SOW.md:5-10] 99.99%", ("[02_SOW.md:5-10]",), "ok",
+            12.0, 1.0, 1.0, 200.0, 300, confidence=0.99, conflict_prob=0.27, options=opts,
+        )
+        out = format_repl_answer(f, compact=True, ansi=False)
+        self.assertIn("Corroborated by [03_Summary.md:1-3]", out)
+        self.assertIn("[ALSO CITED · conflict 27%] [01_MSA.md:1-6] → 99.95%", out)
+
 
 if __name__ == "__main__":
     unittest.main()
