@@ -13,7 +13,7 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from roomba.model import IMG_SIZE, LATENT_DIM, RoombaJEPAEngine
+from roomba.model import DEFAULT_IMG_SIZE, LATENT_DIM, RoombaJEPAEngine
 from roomba.sim import (
     CoverageGrid,
     LiDARBaselineController,
@@ -44,6 +44,12 @@ START_PRESETS: list[dict[str, Any]] = [
         "desc": "Starts between the loose fringed shag rug and the floor charging cables.",
         "start": {"x": -0.18, "y": -0.88, "yaw": 2.25},
     },
+    {
+        "id": "sled_rail",
+        "name": "Face Sled-Leg Floor Rail",
+        "desc": "Starts directly facing the 2.2cm brushed-steel floor rail — below LiDAR & bumper; high-centers the chassis.",
+        "start": {"x": -0.22, "y": 0.34, "yaw": -1.57},
+    },
 ]
 
 
@@ -63,22 +69,22 @@ class SimSession:
         self.grid = CoverageGrid()
         self.grid.mark_visited(pose)
         self.last_proprio = step_roomba(pose, (0.0, 0.0)).proprio
-        self.last_hazards = np.zeros(4, dtype=np.float32)
+        self.last_hazards = np.zeros(5, dtype=np.float32)
         self.lidar_ctrl = LiDARBaselineController()
         self.warm_start: np.ndarray | None = None
         self.prev_target: tuple[int, int] | None = None
         self.target_age = 0
         self.step_count = 0
-        self.counts = {"slips": 0, "tangles": 0, "wedges": 0, "bumps": 0}
+        self.counts = {"slips": 0, "tangles": 0, "wedges": 0, "bumps": 0, "high_centers": 0}
         self.path = [pose.as_dict()]
         return self.snapshot(plan=None)
 
     def _cur_pred_hazards(self, lo_rgb: np.ndarray) -> dict[str, float]:
         s0 = self.engine.model.encoder(mx.array(lo_rgb[None, ...]))
-        h0 = mx.sigmoid(self.engine.model.hazard_head(s0)[0, :4])
+        h0 = mx.sigmoid(self.engine.model.hazard_head(s0)[0, :5])
         mx.eval(h0)
         vals = [round(float(v), 3) for v in np.asarray(h0).tolist()]
-        return {"slip": vals[0], "tangle": vals[1], "wedge": vals[2], "bump": vals[3]}
+        return {"slip": vals[0], "tangle": vals[1], "wedge": vals[2], "bump": vals[3], "high_center": vals[4]}
 
     def snapshot(self, plan: dict[str, Any] | None) -> dict[str, Any]:
         hd = self.engine.renderer_hd.render_one(self.pose)
@@ -91,7 +97,7 @@ class SimSession:
             "waypoint": {"x": round(wp[0], 3), "y": round(wp[1], 3)},
             "coverage_pct": self.grid.coverage_pct(),
             "counts": dict(self.counts),
-            "total_traps": self.counts["slips"] + self.counts["tangles"] + self.counts["wedges"],
+            "total_traps": self.counts["slips"] + self.counts["tangles"] + self.counts["wedges"] + self.counts["high_centers"],
             "proprio": {
                 "v_actual": pr[0],
                 "slip": pr[1],
@@ -99,12 +105,14 @@ class SimSession:
                 "i_brush": pr[3],
                 "imu_pitch": pr[4],
                 "bump": pr[5],
+                "wheel_drop": pr[6],
             },
             "cur_hazards": {
                 "slip": bool(self.last_hazards[0] > 0.5),
                 "tangle": bool(self.last_hazards[1] > 0.5),
                 "wedge": bool(self.last_hazards[2] > 0.5),
                 "bump": bool(self.last_hazards[3] > 0.5),
+                "high_center": bool(self.last_hazards[4] > 0.5),
             },
             "cur_pred_hazards": plan["cur_pred_hazards"] if plan else self._cur_pred_hazards(lo),
             "grid": self.grid.to_list(),
@@ -154,7 +162,8 @@ class SimSession:
 
         out = step_roomba(self.pose, act)
         self._record(out)
-        if mode == "jepa" and float(np.max(out.hazards[:3])) > 0.5:
+        trap_hit = max(float(out.hazards[0]), float(out.hazards[1]), float(out.hazards[2]), float(out.hazards[4])) > 0.5
+        if mode == "jepa" and trap_hit:
             ax = self.pose.x + 0.18 * math.cos(self.pose.yaw)
             ay = self.pose.y + 0.18 * math.sin(self.pose.yaw)
             self.grid.mark_jepa_hazard(self.pose.x, self.pose.y, votes=2)
@@ -178,6 +187,8 @@ class SimSession:
             self.counts["wedges"] += 1
         if out.hazards[3] > 0.5:
             self.counts["bumps"] += 1
+        if out.hazards[4] > 0.5:
+            self.counts["high_centers"] += 1
 
 
 def make_handler(engine: RoombaJEPAEngine) -> type[BaseHTTPRequestHandler]:
@@ -218,7 +229,7 @@ def make_handler(engine: RoombaJEPAEngine) -> type[BaseHTTPRequestHandler]:
                     {
                         "params": engine.param_count,
                         "latent_dim": LATENT_DIM,
-                        "img_size": IMG_SIZE,
+                        "img_size": engine.img_size,
                         "train_ms": round(engine.train_ms, 1),
                         "loaded_from_cache": engine.loaded_from_cache,
                         "metrics": engine.metrics.as_dict(),
@@ -265,10 +276,11 @@ def main() -> None:
     parser.add_argument("--host", type=str, default="127.0.0.1")
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--retrain", action="store_true")
+    parser.add_argument("--img-size", type=int, default=DEFAULT_IMG_SIZE, choices=[32, 64])
     args = parser.parse_args()
 
-    print(f"Initializing Roomba-JEPA (retrain={args.retrain})...")
-    engine = RoombaJEPAEngine(use_cache=True, retrain=args.retrain)
+    print(f"Initializing Roomba-JEPA ({args.img_size}x{args.img_size}, retrain={args.retrain})...")
+    engine = RoombaJEPAEngine(img_size=args.img_size, use_cache=True, retrain=args.retrain)
     assert engine.metrics is not None
     m = engine.metrics
     src = "cached weights" if engine.loaded_from_cache else f"trained in {engine.train_ms/1000:.1f}s"

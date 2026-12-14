@@ -38,14 +38,20 @@ RUG_MAX = (-0.22, -0.22)
 CLUTTER_ITEMS: tuple[tuple[float, float, float, tuple[float, float, float], str], ...] = (
     (0.06, -0.58, 0.13, (0.96, 0.80, 0.14), "charging_cable"),
     (0.66, -0.48, 0.13, (0.95, 0.24, 0.48), "sock_pile"),
-    (-0.08, 0.18, 0.12, (0.18, 0.90, 0.94), "ribbon_toy"),
+    (0.78, -0.10, 0.12, (0.18, 0.90, 0.94), "ribbon_toy"),
     (0.42, -0.06, 0.12, (0.94, 0.46, 0.16), "power_cord"),
 )
 
-# Proprioception vector (6D): [v_actual, slip, i_wheel, i_brush, imu_pitch, bump]
-PROPRIO_DIM = 6
-# Hazard vector (4D): [slip_hazard, tangle_hazard, wedge_hazard, bump_hazard]
-HAZARD_DIM = 4
+# 5. HAZARD D — Long Thin Flush Floor Rail / Cantilevered Sled Leg (z=0.022m, width=4.5cm, length=64cm)
+#    Completely below 8.2cm LiDAR AND 5.5cm bumper! Front caster rolls over, belly chassis HIGH-CENTERS
+#    on top: drive wheels drop & spin freely in mid-air (low I_wheel, slip=0.96, wheel_drop=0.95, zero motion)!
+RAIL_MIN = (-0.54, 0.02, 0.0)
+RAIL_MAX = (0.10, 0.065, 0.022)
+
+# Proprioception vector (7D): [v_actual, slip, i_wheel, i_brush, imu_pitch, bump, wheel_drop]
+PROPRIO_DIM = 7
+# Hazard vector (5D): [slip_hazard, tangle_hazard, wedge_hazard, bump_hazard, high_center_hazard]
+HAZARD_DIM = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,8 +104,23 @@ def in_clutter_trap(x: float, y: float, pad: float = ROBOT_R * 0.65) -> bool:
     return False
 
 
+def in_rail_high_center(x: float, y: float, pad: float = ROBOT_R * 0.65) -> bool:
+    """Belly of robot chassis straddles the thin flush floor rail -> high-centered / beached!"""
+    return (
+        RAIL_MIN[0] - pad * 0.5 < x < RAIL_MAX[0] + pad * 0.5
+        and RAIL_MIN[1] - pad < y < RAIL_MAX[1] + pad
+    )
+
+
+def _sweeps_rail(x0: float, y0: float, x1: float, y1: float) -> bool:
+    for alpha in (0.33, 0.67, 1.0):
+        if in_rail_high_center(x0 + alpha * (x1 - x0), y0 + alpha * (y1 - y0)):
+            return True
+    return False
+
+
 def any_hazard_at(x: float, y: float) -> bool:
-    return in_overhang_wedge(x, y) or in_rug_trap(x, y) or in_clutter_trap(x, y)
+    return in_overhang_wedge(x, y) or in_rug_trap(x, y) or in_clutter_trap(x, y) or in_rail_high_center(x, y)
 
 
 def step_roomba(pose: RoombaPose, action: tuple[float, float] | np.ndarray) -> StepOutcome:
@@ -121,6 +142,8 @@ def step_roomba(pose: RoombaPose, action: tuple[float, float] | np.ndarray) -> S
     slip = 0.0
     wedge = 0.0
     tangle = 0.0
+    high_center = 0.0
+    wheel_drop = 0.0
     i_wheel = 0.15 + 0.15 * abs(v_cmd)
     i_brush = 0.18
     imu_pitch = 0.0
@@ -130,16 +153,35 @@ def step_roomba(pose: RoombaPose, action: tuple[float, float] | np.ndarray) -> S
         wedge = 1.0
         i_wheel = 0.96
         imu_pitch = 0.88
-        # If moving deeper toward overhang center, turret jams; backing away slightly is allowed
         ocx = 0.5 * (OVERHANG_MIN[0] + OVERHANG_MAX[0])
         ocy = 0.5 * (OVERHANG_MIN[1] + OVERHANG_MAX[1])
         d_now = (pose.x - ocx) ** 2 + (pose.y - ocy) ** 2
         d_new = (tx - ocx) ** 2 + (ty - ocy) ** 2
         if d_new < d_now:
-            # Wedged deeper -> barely creeps in and stalls
             tx = pose.x + dx * 0.15
             ty = pose.y + dy * 0.15
             slip = 0.70
+
+    # Check long thin flush floor rail (swept check so discrete step cannot tunnel over thin 4.5cm bar!)
+    if _sweeps_rail(pose.x, pose.y, tx, ty):
+        high_center = 1.0
+        wheel_drop = 0.95
+        slip = 0.96
+        imu_pitch = max(imu_pitch, 0.78)
+        i_wheel = 0.12  # Free-spinning unloaded drive wheels -> low current!
+        rcy = 0.5 * (RAIL_MIN[1] + RAIL_MAX[1])
+        already_on = in_rail_high_center(pose.x, pose.y)
+        moving_away = already_on and (abs(ty - rcy) > abs(pose.y - rcy)) and v_cmd < -0.35
+        if moving_away:
+            tx = pose.x + (tx - pose.x) * 0.55
+            ty = pose.y + (ty - pose.y) * 0.55
+        elif not already_on:
+            # Rolls front caster over and beaches chassis center right onto the rail!
+            tx = 0.5 * (pose.x + tx)
+            ty = rcy + (0.015 if pose.y >= rcy else -0.015)
+        else:
+            tx = pose.x + (tx - pose.x) * 0.05
+            ty = pose.y + (ty - pose.y) * 0.05
 
     # Check loose fringed rug (bunching + severe wheel slip)
     if in_rug_trap(tx, ty):
@@ -171,13 +213,13 @@ def step_roomba(pose: RoombaPose, action: tuple[float, float] | np.ndarray) -> S
             ny = ty
 
     actual_dist = math.hypot(nx - pose.x, ny - pose.y)
-    # Signed forward progress along heading
     signed_prog = ((nx - pose.x) * math.cos(new_yaw) + (ny - pose.y) * math.sin(new_yaw)) / STEP_V
     if abs(v_cmd) > 0.25 and actual_dist < 0.35 * abs(v_cmd) * STEP_V:
         slip = max(slip, 0.65)
 
-    proprio = np.array([signed_prog, slip, i_wheel, i_brush, imu_pitch, bump], dtype=np.float32)
-    hazards = np.array([1.0 if slip > 0.55 and bump < 0.5 and wedge < 0.5 and tangle < 0.5 else 0.0, tangle, wedge, bump], dtype=np.float32)
+    proprio = np.array([signed_prog, slip, i_wheel, i_brush, imu_pitch, bump, wheel_drop], dtype=np.float32)
+    rug_flag = 1.0 if slip > 0.55 and bump < 0.5 and wedge < 0.5 and tangle < 0.5 and high_center < 0.5 else 0.0
+    hazards = np.array([rug_flag, tangle, wedge, bump, high_center], dtype=np.float32)
     return StepOutcome(pose=RoombaPose(nx, ny, new_yaw), proprio=proprio, hazards=hazards)
 
 
@@ -559,6 +601,14 @@ class RoombaRenderer:
         best_col = mx.where(hit_ov[..., None], ov_col, best_col)
         best_n = mx.where(hit_ov[..., None], n_ov, best_n)
 
+        # 3b. Long Thin Flush Floor Rail / Cantilevered Sled Leg (brushed chrome steel, z=0..2.2cm)
+        t_rail, n_rail = _ray_aabb_mlx(ro, rd, RAIL_MIN, RAIL_MAX)
+        hit_rail = t_rail < best_t
+        rail_col = mx.where((n_rail[..., 2] > 0.5)[..., None], mx.array([0.88, 0.91, 0.96]), mx.array([0.52, 0.56, 0.62]))
+        best_t = mx.where(hit_rail, t_rail, best_t)
+        best_col = mx.where(hit_rail[..., None], rail_col, best_col)
+        best_n = mx.where(hit_rail[..., None], n_rail, best_n)
+
         # 4. Floor clutter items (flattened 3D floor mounds / coiled cables / socks at z=0.025)
         for cx, cy, cr, rgb, _ in CLUTTER_ITEMS:
             # Ellipsoid scaled in z (squash z by 3.2x -> low floor cable/sock pile, height ~0.04m)
@@ -628,8 +678,8 @@ def generate_roomba_dataset(
             else:
                 a_cur = np.clip(a_cur + rng.normal(0.0, 0.30, size=2), -1.0, 1.0).astype(np.float32)
             out = step_roomba(p, a_cur)
-            # If stalled hard, occasionally reverse/turn so logs contain both trap hits AND escape maneuvers!
-            if out.proprio[5] > 0.5 or out.hazards[2] > 0.5:
+            # If stalled hard (wall, overhang wedge, or high-centered on rail), occasionally reverse/turn so logs contain escapes!
+            if out.proprio[5] > 0.5 or out.hazards[2] > 0.5 or out.hazards[4] > 0.5:
                 if rng.random() < 0.55:
                     a_cur = np.array([rng.uniform(-0.9, -0.3), float(rng.choice([-1.0, 1.0]) * rng.uniform(0.5, 1.0))], dtype=np.float32)
                     out = step_roomba(p, a_cur)
@@ -663,6 +713,8 @@ def scene_metadata() -> dict[str, Any]:
         "overhang_max": list(OVERHANG_MAX),
         "rug_min": list(RUG_MIN),
         "rug_max": list(RUG_MAX),
+        "rail_min": list(RAIL_MIN),
+        "rail_max": list(RAIL_MAX),
         "clutter": [
             {"x": cx, "y": cy, "r": cr, "rgb": list(rgb), "label": lbl}
             for cx, cy, cr, rgb, lbl in CLUTTER_ITEMS

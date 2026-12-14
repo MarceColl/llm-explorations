@@ -136,6 +136,7 @@
   .trap-banner.wedge { background: rgba(192, 132, 252, 0.92); color: #0b0f17; }
   .trap-banner.tangle { background: rgba(251, 113, 133, 0.92); color: #0b0f17; }
   .trap-banner.slip { background: rgba(251, 191, 36, 0.92); color: #0b0f17; }
+  .trap-banner.hc { background: rgba(226, 232, 240, 0.95); color: #0b0f17; }
 
   .mode-bar {
     display: grid;
@@ -182,7 +183,7 @@
 
   .gauges {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     gap: 6px;
   }
   .gauge {
@@ -250,7 +251,7 @@
 
   .score-grid {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(6, 1fr);
     gap: 7px;
   }
   .sbox {
@@ -293,7 +294,7 @@
 <header>
   <div class="brand">
     <h1>Roomba-JEPA</h1>
-    <span>Sim-first Hybrid SLAM + Multimodal Visual JEPA (`32×32` floor RGB + 6D proprio → ℝ<sup>24</sup>)</span>
+    <span id="brandSub">Sim-first Hybrid SLAM + Visual JEPA (floor RGB → ℝ<sup>24</sup> · 4 LiDAR-blind traps)</span>
   </div>
   <div class="badges" id="headerBadges"><span class="badge">Loading…</span></div>
 </header>
@@ -309,8 +310,8 @@
     <div class="cam-wrap">
       <canvas id="curCam" class="main-cam" width="128" height="128"></canvas>
       <div id="trapBanner" class="trap-banner"></div>
-      <span class="cam-inset-tag">JEPA 32×32</span>
-      <canvas id="curModelIn" class="cam-inset" width="32" height="32"></canvas>
+      <span class="cam-inset-tag" id="insetTag">JEPA 64×64</span>
+      <canvas id="curModelIn" class="cam-inset" width="64" height="64"></canvas>
     </div>
 
     <div class="mode-bar">
@@ -344,6 +345,11 @@
         <div class="gbar"><div id="gbWedge" style="background:var(--purple)"></div></div>
       </div>
       <div class="gauge">
+        <div class="gl">Wheel Drop</div>
+        <div class="gv" id="gDrop">0.00</div>
+        <div class="gbar"><div id="gbDrop" style="background:#e2e8f0"></div></div>
+      </div>
+      <div class="gauge">
         <div class="gl">Bumper</div>
         <div class="gv" id="gBump">OFF</div>
         <div class="gbar"><div id="gbBump" style="background:var(--accent)"></div></div>
@@ -356,10 +362,11 @@
         <span id="planMsBadge">—</span>
       </div>
       <div class="h-cols" id="horizonCols"></div>
-      <div style="display:flex;gap:12px;margin-top:6px;font-size:10px;color:var(--muted)">
+      <div style="display:flex;gap:12px;margin-top:6px;font-size:10px;color:var(--muted);flex-wrap:wrap">
         <span><i class="dot" style="background:var(--amber)"></i> Rug Slip</span>
         <span><i class="dot" style="background:var(--red)"></i> Cable Tangle</span>
         <span><i class="dot" style="background:var(--purple)"></i> Overhang Wedge</span>
+        <span><i class="dot" style="background:#e2e8f0"></i> Rail High-Center</span>
       </div>
     </div>
 
@@ -384,7 +391,8 @@
       <span><i class="dot" style="background:#b45309"></i>JEPA-Stamped Virtual No-Go</span>
       <span><i class="dot" style="background:#d9464f"></i>Loose Fringed Rug</span>
       <span><i class="dot" style="background:#facc15"></i>Floor Cables/Socks</span>
-      <span><i class="dot" style="background:#a855f7"></i>Low Sofa Overhang (LiDAR blind)</span>
+      <span><i class="dot" style="background:#a855f7"></i>Low Sofa Overhang</span>
+      <span><i class="dot" style="background:#cbd5e1"></i>Flush Floor Rail (z=2.2cm)</span>
       <span><i class="dot" style="background:var(--accent)"></i>JEPA 6-Step CEM Arc</span>
     </div>
 
@@ -409,6 +417,10 @@
         <div class="sl">Rug Slips</div>
         <div class="sv" id="sSlips" style="color:var(--amber)">0</div>
       </div>
+      <div class="sbox">
+        <div class="sl">High-Centers</div>
+        <div class="sv" id="sHC" style="color:#e2e8f0">0</div>
+      </div>
     </div>
 
     <div class="card-title" style="margin-top:2px">
@@ -418,11 +430,12 @@
       <thead>
         <tr>
           <th>Controller</th>
-          <th>Safe Floor Coverage</th>
-          <th>Total Traps</th>
+          <th>Safe Cov</th>
+          <th>Traps</th>
           <th>Wedges</th>
           <th>Tangles</th>
-          <th>Rug Slips</th>
+          <th>Slips</th>
+          <th>Rail HC</th>
         </tr>
       </thead>
       <tbody id="benchBody"></tbody>
@@ -472,7 +485,8 @@ function updateUI(snap) {
   // Trap banner
   const b = document.getElementById("trapBanner");
   b.className = "trap-banner";
-  if (snap.cur_hazards.wedge) { b.textContent = "WEDGED UNDER SOFA OVERHANG (Bumper=OFF!)"; b.classList.add("show", "wedge"); }
+  if (snap.cur_hazards.high_center) { b.textContent = "HIGH-CENTERED ON FLUSH RAIL (Wheel Drop=0.95, Low I!)"; b.classList.add("show", "hc"); }
+  else if (snap.cur_hazards.wedge) { b.textContent = "WEDGED UNDER SOFA OVERHANG (Bumper=OFF!)"; b.classList.add("show", "wedge"); }
   else if (snap.cur_hazards.tangle) { b.textContent = "CABLE/SOCK BRUSH ENTANGLEMENT!"; b.classList.add("show", "tangle"); }
   else if (snap.cur_hazards.slip) { b.textContent = "LOOSE RUG BUNCHING / WHEEL SLIP!"; b.classList.add("show", "slip"); }
 
@@ -485,6 +499,8 @@ function updateUI(snap) {
   const wVal = Math.max(pr.i_wheel, pr.imu_pitch);
   document.getElementById("gWedge").textContent = wVal.toFixed(2);
   document.getElementById("gbWedge").style.width = `${Math.min(100, wVal * 100)}%`;
+  document.getElementById("gDrop").textContent = pr.wheel_drop.toFixed(2);
+  document.getElementById("gbDrop").style.width = `${Math.min(100, pr.wheel_drop * 100)}%`;
   document.getElementById("gBump").textContent = pr.bump > 0.5 ? "HIT" : "OFF";
   document.getElementById("gbBump").style.width = pr.bump > 0.5 ? "100%" : "0%";
 
@@ -495,6 +511,7 @@ function updateUI(snap) {
   document.getElementById("sWedges").textContent = snap.counts.wedges;
   document.getElementById("sTangles").textContent = snap.counts.tangles;
   document.getElementById("sSlips").textContent = snap.counts.slips;
+  document.getElementById("sHC").textContent = snap.counts.high_centers;
 
   // 6-step JEPA predicted hazard strip
   const hc = document.getElementById("horizonCols");
@@ -506,6 +523,7 @@ function updateUI(snap) {
         <div style="height:${Math.round(h.slip*100)}%;background:var(--amber)" title="Slip ${h.slip}"></div>
         <div style="height:${Math.round(h.tangle*100)}%;background:var(--red)" title="Tangle ${h.tangle}"></div>
         <div style="height:${Math.round(h.wedge*100)}%;background:var(--purple)" title="Wedge ${h.wedge}"></div>
+        <div style="height:${Math.round((h.high_center||0)*100)}%;background:#e2e8f0" title="HighCenter ${h.high_center||0}"></div>
       </div>
       <span>t+${i+1}</span>
     </div>
@@ -587,6 +605,21 @@ function drawApartmentMap() {
   ctx.fillStyle = "#e9d5ff";
   ctx.fillText("LOW SOFA OVERHANG", (ovx0 + ovx1) / 2, (ovy0 + ovy1) / 2 - 2);
   ctx.fillText("(z=9.2cm · WEDGE)", (ovx0 + ovx1) / 2, (ovy0 + ovy1) / 2 + 11);
+
+  // 4b. Long Thin Flush Floor Rail / Sled Leg (Trap D — z=2.2cm, high-centers chassis!)
+  if (sc.rail_min && sc.rail_max) {
+    const rlx0 = toX(sc.rail_min[0]), rlx1 = toX(sc.rail_max[0]);
+    const rly0 = toY(sc.rail_max[1]), rly1 = toY(sc.rail_min[1]);
+    ctx.fillStyle = "#cbd5e1";
+    ctx.strokeStyle = "#f8fafc";
+    ctx.lineWidth = 1.5;
+    ctx.fillRect(rlx0, rly0, rlx1 - rlx0, Math.max(6, rly1 - rly0));
+    ctx.strokeRect(rlx0, rly0, rlx1 - rlx0, Math.max(6, rly1 - rly0));
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "9px ui-monospace, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("FLUSH SLED RAIL (z=2.2cm · HIGH-CENTER)", (rlx0 + rlx1) / 2, rly0 - 4);
+  }
 
   // 5. Floor Clutter (Trap C — Cables / Socks)
   for (const cl of sc.clutter) {
@@ -719,9 +752,10 @@ async function init() {
   const res = await fetch("/api/info");
   st.info = await res.json();
   const m = st.info.metrics;
+  document.getElementById("insetTag").textContent = `JEPA ${st.info.img_size}×${st.info.img_size}`;
   document.getElementById("headerBadges").innerHTML = `
-    <span class="badge">Params <b>${(st.info.params/1000).toFixed(0)}K</b></span>
-    <span class="badge good">5-Step Hazard Acc <b>${(m.acc_any_hazard_k5*100).toFixed(1)}%</b> (Wedge F1=${m.f1_wedge_k5})</span>
+    <span class="badge">Params <b>${(st.info.params/1000).toFixed(0)}K</b> (${st.info.img_size}×${st.info.img_size})</span>
+    <span class="badge good">5-Step Hazard Acc <b>${(m.acc_any_hazard_k5*100).toFixed(1)}%</b> (Rail HC F1=${m.f1_high_center_k5})</span>
     <span class="badge bad">LiDAR Traps <b>${m.lidar_traps}</b></span>
     <span class="badge good">JEPA Traps <b>${m.jepa_traps}</b> (${m.jepa_coverage}% cov)</span>
   `;
@@ -734,14 +768,16 @@ async function init() {
       <td>${m.lidar_wedges}</td>
       <td>${m.lidar_tangles}</td>
       <td>${m.lidar_slips}</td>
+      <td>${m.lidar_high_centers}</td>
     </tr>
     <tr>
-      <td style="color:var(--green);font-weight:700">Hybrid SLAM + JEPA Local MPC</td>
+      <td style="color:var(--green);font-weight:700">Hybrid SLAM + JEPA (${st.info.img_size}px)</td>
       <td style="color:var(--green);font-weight:700">${m.jepa_coverage.toFixed(1)}%</td>
       <td style="color:var(--green);font-weight:700">${m.jepa_traps}</td>
       <td>${m.jepa_wedges}</td>
       <td>${m.jepa_tangles}</td>
       <td>${m.jepa_slips}</td>
+      <td>${m.jepa_high_centers}</td>
     </tr>
   `;
 
