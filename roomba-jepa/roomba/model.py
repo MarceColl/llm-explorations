@@ -608,7 +608,7 @@ class RoombaJEPAEngine:
         fan_x = np.full(len(fan_omegas), pose.x, dtype=np.float32)
         fan_y = np.full(len(fan_omegas), pose.y, dtype=np.float32)
         fan_yaw = np.full(len(fan_omegas), pose.yaw, dtype=np.float32)
-        for k_step in range(1, 5):
+        for k_step in range(1, 4):
             a_fan = mx.array([[0.85, w if k_step == 1 else 0.0] for w in fan_omegas], dtype=mx.float32)
             fan_s = self.model.predictor(fan_s, a_fan)
             fh = mx.sigmoid(self.model.hazard_head(fan_s)[:, :HAZARD_DIM])
@@ -620,7 +620,7 @@ class RoombaJEPAEngine:
                 fan_x[idx] += math.cos(float(fan_yaw[idx])) * 0.85 * STEP_V
                 fan_y[idx] += math.sin(float(fan_yaw[idx])) * 0.85 * STEP_V
                 trap_p = max(float(fh_np[idx, 0]), float(fh_np[idx, 1]), float(fh_np[idx, 2]), float(fh_np[idx, 4]))
-                if trap_p > 0.55:
+                if trap_p > 0.68:
                     discovered_traps.append((float(fan_x[idx]), float(fan_y[idx])))
 
         h0 = mx.sigmoid(self.model.hazard_head(s0)[0, :HAZARD_DIM])

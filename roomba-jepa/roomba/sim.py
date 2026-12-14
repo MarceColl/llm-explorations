@@ -380,7 +380,7 @@ class CoverageGrid:
             for dr, dc in dirs:
                 nr, nc = r + dr, c + dc
                 if 0 <= nr < self.grid_n and 0 <= nc < self.grid_n and not self.solid_mask[nr, nc]:
-                    step_cost = 8 if self.jepa_hazard_mask[nr, nc] else 1
+                    step_cost = 35 if self.jepa_hazard_mask[nr, nc] else 1
                     nd = d + step_cost
                     if nd < dist.get((nr, nc), 10**9):
                         dist[(nr, nc)] = nd
@@ -410,8 +410,27 @@ class CoverageGrid:
             path.append(cur)
             cur = parent[cur]
         path.reverse()
-        idx = min(lookahead_cells, len(path) - 1)
-        return self.cell_center(path[idx][0], path[idx][1])
+
+        # Pure-pursuit line-of-sight lookahead: advance up to `lookahead_cells` along the Dijkstra path,
+        # stopping BEFORE any corner where the straight line cuts through solid_mask or jepa_hazard_mask!
+        best_idx = min(1, len(path) - 1)
+        max_idx = min(lookahead_cells, len(path) - 1)
+        for idx in range(1, max_idx + 1):
+            wx, wy = self.cell_center(path[idx][0], path[idx][1])
+            clear = True
+            for k in range(1, 7):
+                a = k / 7.0
+                sx = pose.x + a * (wx - pose.x)
+                sy = pose.y + a * (wy - pose.y)
+                rr, cc = self.world_to_rc(sx, sy)
+                if self.solid_mask[rr, cc] or self.jepa_hazard_mask[rr, cc]:
+                    clear = False
+                    break
+            if clear:
+                best_idx = idx
+            else:
+                break
+        return self.cell_center(path[best_idx][0], path[best_idx][1])
 
     def to_list(self) -> list[list[int]]:
         """0=unvisited, 1=cleaned, 2=solid, 3=jepa_discovered_hazard."""

@@ -738,8 +738,7 @@ async function runLoop(untilComplete) {
 
   const startStep = st.snap ? st.snap.step : 0;
   const maxSteps = untilComplete ? startStep + 1200 : startStep + 180;
-  let lastCov = st.snap ? st.snap.coverage_pct : 0;
-  let staleSteps = 0;
+  const recentPos = [];
 
   while (st.running && st.snap && st.snap.step < maxSteps) {
     await doStepAuto();
@@ -748,15 +747,19 @@ async function runLoop(untilComplete) {
       document.getElementById("stepInfo").textContent = `Complete! ${st.snap.coverage_pct.toFixed(1)}% cleaned in ${st.snap.step} steps (${st.snap.total_traps} traps)`;
       break;
     }
-    if (st.snap.coverage_pct > lastCov + 0.05) {
-      lastCov = st.snap.coverage_pct;
-      staleSteps = 0;
-    } else {
-      staleSteps += 1;
-    }
-    if (untilComplete && staleSteps >= 120) {
-      document.getElementById("stepInfo").textContent = `Stopped (stalled at ${st.snap.coverage_pct.toFixed(1)}% after ${st.snap.step} steps, ${st.snap.total_traps} traps)`;
-      break;
+    // True dead-jam guard ONLY: immobile inside a 3cm box for 60 straight steps (never trips during corridor transits!)
+    recentPos.push([st.snap.pose.x, st.snap.pose.y]);
+    if (recentPos.length > 60) recentPos.shift();
+    if (untilComplete && recentPos.length === 60) {
+      let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+      for (const [px, py] of recentPos) {
+        if (px < minX) minX = px; if (px > maxX) maxX = px;
+        if (py < minY) minY = py; if (py > maxY) maxY = py;
+      }
+      if (Math.hypot(maxX - minX, maxY - minY) < 0.03) {
+        document.getElementById("stepInfo").textContent = `Physically Jammed at step ${st.snap.step} (${st.snap.coverage_pct.toFixed(1)}% cov, ${st.snap.total_traps} traps)`;
+        break;
+      }
     }
     await new Promise(r => setTimeout(r, untilComplete ? 15 : 40));
   }

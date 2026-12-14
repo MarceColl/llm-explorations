@@ -73,7 +73,10 @@ class SimSession:
         self.lidar_ctrl = LiDARBaselineController()
         self.warm_start: np.ndarray | None = None
         self.prev_target: tuple[int, int] | None = None
-        self.target_age = 0
+        self.best_target_dist = 1e9
+        self.target_no_prog = 0
+        self.escape_dir = 1.0
+        self.escape_steps = 0
         self.step_count = 0
         self.counts = {"slips": 0, "tangles": 0, "wedges": 0, "bumps": 0, "high_centers": 0}
         self.path = [pose.as_dict()]
@@ -140,6 +143,17 @@ class SimSession:
         plan: dict[str, Any] | None = None
         if mode == "lidar":
             act = self.lidar_ctrl.act(self.pose, self.grid, self.last_proprio)
+        elif max(float(self.last_hazards[0]), float(self.last_hazards[1]), float(self.last_hazards[2]), float(self.last_hazards[4])) > 0.5:
+            # Start/extend 3-step escape: back straight off trap, then pivot cleanly away!
+            if self.escape_steps == 0:
+                self.escape_dir = -self.escape_dir
+            self.escape_steps = 3
+            act = (-1.0, 0.0)
+            self.warm_start = None
+        elif self.escape_steps > 0:
+            self.escape_steps -= 1
+            act = (-0.65, 0.0) if self.escape_steps == 2 else (0.15, 1.0 * self.escape_dir)
+            self.warm_start = None
         else:
             plan = self.engine.plan_hybrid_step(
                 self.pose,
@@ -154,15 +168,26 @@ class SimSession:
             pa = np.array(plan["planned_actions"], dtype=np.float32)
             self.warm_start = np.vstack([pa[1:], np.array([[0.5, 0.0]], dtype=np.float32)])
 
-            if self.grid.active_target is not None and self.grid.active_target == self.prev_target:
-                self.target_age += 1
-            else:
-                self.prev_target = self.grid.active_target
-                self.target_age = 0
-            if self.target_age >= 12:
-                self.grid.blacklist_active_target(steps=180)
-                self.target_age = 0
-                self.warm_start = None
+            # Progress-based target timeout: ONLY blacklist a target if we fail to make forward progress toward it!
+            tgt = self.grid.active_target
+            if tgt is not None:
+                tx, ty = self.grid.cell_center(tgt[0], tgt[1])
+                d_tgt = math.hypot(self.pose.x - tx, self.pose.y - ty)
+                if tgt != self.prev_target:
+                    self.prev_target = tgt
+                    self.best_target_dist = d_tgt
+                    self.target_no_prog = 0
+                elif d_tgt < self.best_target_dist - 0.06:
+                    self.best_target_dist = d_tgt
+                    self.target_no_prog = 0
+                else:
+                    self.target_no_prog += 1
+                if self.target_no_prog >= 10:
+                    self.grid.blacklist_active_target(steps=10000)
+                    self.prev_target = None
+                    self.best_target_dist = 1e9
+                    self.target_no_prog = 0
+                    self.warm_start = None
 
         out = step_roomba(self.pose, act)
         self._record(out)
@@ -172,7 +197,7 @@ class SimSession:
             ay = self.pose.y + 0.18 * math.sin(self.pose.yaw)
             self.grid.mark_jepa_hazard(self.pose.x, self.pose.y, votes=2)
             self.grid.mark_jepa_hazard(ax, ay, votes=2)
-            self.grid.blacklist_active_target(steps=180)
+            self.grid.blacklist_active_target(steps=10000)
             self.warm_start = None
         return self.snapshot(plan=plan)
 
