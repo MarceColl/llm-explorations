@@ -1,0 +1,787 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Roomba-JEPA — Hybrid SLAM + Multimodal Visual JEPA</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #111827;
+    --panel2: #172033;
+    --border: #243047;
+    --text: #e5edf8;
+    --muted: #8ea0bc;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #fb7185;
+    --purple: #c084fc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    background: #0d1320;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+  .brand span { color: var(--muted); font-size: 12px; }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+  .badge {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .badge b { color: var(--text); font-weight: 600; }
+  .badge.good b { color: var(--green); }
+  .badge.bad b { color: var(--red); }
+
+  main {
+    display: grid;
+    grid-template-columns: minmax(410px, 1fr) minmax(460px, 1.15fr);
+    gap: 14px;
+    padding: 14px 16px 20px;
+    max-width: 1480px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 700;
+  }
+
+  .cam-wrap {
+    position: relative;
+    width: 100%;
+    max-width: 340px;
+    aspect-ratio: 1 / 1;
+    margin: 0 auto;
+    border-radius: 9px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: #060911;
+  }
+  .cam-wrap canvas.main-cam {
+    width: 100%;
+    height: 100%;
+    display: block;
+    image-rendering: pixelated;
+  }
+  .cam-inset {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    width: 64px;
+    height: 64px;
+    border: 1px solid rgba(56, 189, 248, 0.8);
+    border-radius: 5px;
+    image-rendering: pixelated;
+  }
+  .cam-inset-tag {
+    position: absolute;
+    right: 8px;
+    bottom: 74px;
+    font-size: 9px;
+    background: rgba(11, 15, 23, 0.85);
+    color: var(--accent);
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+  }
+  .trap-banner {
+    position: absolute;
+    left: 8px;
+    top: 8px;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 5px;
+    display: none;
+  }
+  .trap-banner.show { display: block; }
+  .trap-banner.wedge { background: rgba(192, 132, 252, 0.92); color: #0b0f17; }
+  .trap-banner.tangle { background: rgba(251, 113, 133, 0.92); color: #0b0f17; }
+  .trap-banner.slip { background: rgba(251, 191, 36, 0.92); color: #0b0f17; }
+
+  .mode-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .mode-btn {
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel2);
+    color: var(--muted);
+    font-weight: 700;
+    font-size: 12px;
+    cursor: pointer;
+    text-align: center;
+  }
+  .mode-btn.active.jepa {
+    background: rgba(52, 211, 153, 0.16);
+    border-color: var(--green);
+    color: var(--green);
+  }
+  .mode-btn.active.lidar {
+    background: rgba(251, 113, 133, 0.16);
+    border-color: var(--red);
+    color: var(--red);
+  }
+
+  .controls-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { background: #202c44; }
+  button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  button.primary.running { background: #be123c; border-color: #fb7185; }
+  button.small { padding: 4px 8px; font-size: 11px; }
+
+  .gauges {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .gauge {
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .gauge .gl { font-size: 9px; color: var(--muted); text-transform: uppercase; }
+  .gauge .gv { font-size: 14px; font-weight: 700; margin: 2px 0 4px; }
+  .gbar { height: 5px; background: #1e293b; border-radius: 3px; overflow: hidden; }
+  .gbar > div { height: 100%; width: 0%; transition: width 0.08s; }
+
+  .horizon-strip {
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+  .h-cols {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .h-col {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    font-size: 9px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .h-bar-stack {
+    width: 100%;
+    height: 44px;
+    background: #141e31;
+    border-radius: 4px;
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    padding: 2px;
+  }
+  .h-bar-stack div { flex: 1; border-radius: 2px; min-height: 2px; }
+
+  .map-canvas {
+    width: 100%;
+    height: 410px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: #090e18;
+    display: block;
+  }
+  .legend {
+    display: flex;
+    gap: 11px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+  .score-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 7px;
+  }
+  .sbox {
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 8px;
+    font-variant-numeric: tabular-nums;
+  }
+  .sbox .sl { font-size: 9px; color: var(--muted); text-transform: uppercase; }
+  .sbox .sv { font-size: 16px; font-weight: 700; margin-top: 2px; }
+
+  .bench-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+    background: #0d1320;
+    border-radius: 7px;
+    overflow: hidden;
+    font-variant-numeric: tabular-nums;
+  }
+  .bench-table th, .bench-table td {
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+  }
+  .bench-table th { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+  .presets { display: flex; gap: 6px; flex-wrap: wrap; }
+  .note {
+    font-size: 11px;
+    color: var(--muted);
+    background: rgba(56, 189, 248, 0.06);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Roomba-JEPA</h1>
+    <span>Sim-first Hybrid SLAM + Multimodal Visual JEPA (`32×32` floor RGB + 6D proprio → ℝ<sup>24</sup>)</span>
+  </div>
+  <div class="badges" id="headerBadges"><span class="badge">Loading…</span></div>
+</header>
+
+<main>
+  <!-- LEFT: Floor Camera + Mode Toggle + Proprioception + 8-Step Hazard Lookahead -->
+  <section class="card">
+    <div class="card-title">
+      <span>Floor-Level Robot Camera (z=7.8cm, −11° pitch)</span>
+      <span id="stepInfo" style="color:var(--accent)">Step 0</span>
+    </div>
+
+    <div class="cam-wrap">
+      <canvas id="curCam" class="main-cam" width="128" height="128"></canvas>
+      <div id="trapBanner" class="trap-banner"></div>
+      <span class="cam-inset-tag">JEPA 32×32</span>
+      <canvas id="curModelIn" class="cam-inset" width="32" height="32"></canvas>
+    </div>
+
+    <div class="mode-bar">
+      <button id="modeJepa" class="mode-btn active jepa">Hybrid SLAM + JEPA Hazard MPC</button>
+      <button id="modeLidar" class="mode-btn lidar">Q10-Style LiDAR Baseline</button>
+    </div>
+
+    <div class="controls-row">
+      <button id="btnRun" class="primary">Run Autonomous Clean (180 steps)</button>
+      <button id="btnStep">Step 1×</button>
+      <button id="btnReset">Reset Apartment</button>
+    </div>
+
+    <div class="presets" id="presetBar"></div>
+
+    <div class="card-title"><span>Live Onboard Proprioception (Self-Supervised Sensors)</span></div>
+    <div class="gauges">
+      <div class="gauge">
+        <div class="gl">Wheel Slip</div>
+        <div class="gv" id="gSlip">0.00</div>
+        <div class="gbar"><div id="gbSlip" style="background:var(--amber)"></div></div>
+      </div>
+      <div class="gauge">
+        <div class="gl">Brush Current</div>
+        <div class="gv" id="gBrush">0.18</div>
+        <div class="gbar"><div id="gbBrush" style="background:var(--red)"></div></div>
+      </div>
+      <div class="gauge">
+        <div class="gl">Drive I / Pitch</div>
+        <div class="gv" id="gWedge">0.15</div>
+        <div class="gbar"><div id="gbWedge" style="background:var(--purple)"></div></div>
+      </div>
+      <div class="gauge">
+        <div class="gl">Bumper</div>
+        <div class="gv" id="gBump">OFF</div>
+        <div class="gbar"><div id="gbBump" style="background:var(--accent)"></div></div>
+      </div>
+    </div>
+
+    <div class="horizon-strip">
+      <div class="card-title">
+        <span>JEPA 6-Step Open-Loop Predicted Hazard Lookahead (Zero Future Frames)</span>
+        <span id="planMsBadge">—</span>
+      </div>
+      <div class="h-cols" id="horizonCols"></div>
+      <div style="display:flex;gap:12px;margin-top:6px;font-size:10px;color:var(--muted)">
+        <span><i class="dot" style="background:var(--amber)"></i> Rug Slip</span>
+        <span><i class="dot" style="background:var(--red)"></i> Cable Tangle</span>
+        <span><i class="dot" style="background:var(--purple)"></i> Overhang Wedge</span>
+      </div>
+    </div>
+
+    <div class="note">
+      Use <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to drive manually toward the fringed rug, floor cables, or low sofa overhang (`z = 9.2cm`) and watch JEPA's latent hazard head predict the trap <i>before</i> physical contact.
+    </div>
+  </section>
+
+  <!-- RIGHT: Top-Down Apartment Map + Coverage + Head-to-Head Benchmark -->
+  <section class="card">
+    <div class="card-title">
+      <span>Apartment Coverage Map, 2D LiDAR Rays &amp; JEPA Planned Arc</span>
+      <label style="display:flex;align-items:center;gap:5px;font-weight:500;cursor:pointer">
+        <input type="checkbox" id="chkLidar" checked /> Show 2D LiDAR (z=8.2cm)
+      </label>
+    </div>
+
+    <canvas id="aptMap" class="map-canvas" width="560" height="410"></canvas>
+
+    <div class="legend">
+      <span><i class="dot" style="background:#1c4738"></i>Cleaned Floor</span>
+      <span><i class="dot" style="background:#b45309"></i>JEPA-Stamped Virtual No-Go</span>
+      <span><i class="dot" style="background:#d9464f"></i>Loose Fringed Rug</span>
+      <span><i class="dot" style="background:#facc15"></i>Floor Cables/Socks</span>
+      <span><i class="dot" style="background:#a855f7"></i>Low Sofa Overhang (LiDAR blind)</span>
+      <span><i class="dot" style="background:var(--accent)"></i>JEPA 6-Step CEM Arc</span>
+    </div>
+
+    <div class="score-grid">
+      <div class="sbox">
+        <div class="sl">Coverage</div>
+        <div class="sv" id="sCov" style="color:var(--green)">0.0%</div>
+      </div>
+      <div class="sbox">
+        <div class="sl">Total Traps</div>
+        <div class="sv" id="sTraps">0</div>
+      </div>
+      <div class="sbox">
+        <div class="sl">Wedges</div>
+        <div class="sv" id="sWedges" style="color:var(--purple)">0</div>
+      </div>
+      <div class="sbox">
+        <div class="sl">Tangles</div>
+        <div class="sv" id="sTangles" style="color:var(--red)">0</div>
+      </div>
+      <div class="sbox">
+        <div class="sl">Rug Slips</div>
+        <div class="sv" id="sSlips" style="color:var(--amber)">0</div>
+      </div>
+    </div>
+
+    <div class="card-title" style="margin-top:2px">
+      <span>Verified 180-Step Head-to-Head Benchmark (Same Apartment &amp; Start)</span>
+    </div>
+    <table class="bench-table" id="benchTable">
+      <thead>
+        <tr>
+          <th>Controller</th>
+          <th>Safe Floor Coverage</th>
+          <th>Total Traps</th>
+          <th>Wedges</th>
+          <th>Tangles</th>
+          <th>Rug Slips</th>
+        </tr>
+      </thead>
+      <tbody id="benchBody"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const st = {
+  info: null,
+  snap: null,
+  mode: "jepa",
+  running: false,
+  busy: false,
+  startPreset: { x: -0.95, y: 0.92, yaw: -0.40 },
+};
+
+function drawRgb(canvas, payload) {
+  if (!payload) return;
+  const { w, h, rgb_b64 } = payload;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const bin = atob(rgb_b64);
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  for (let i = 0, j = 0; i < bin.length; i += 3, j += 4) {
+    d[j] = bin.charCodeAt(i); d[j+1] = bin.charCodeAt(i+1); d[j+2] = bin.charCodeAt(i+2); d[j+3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+async function post(url, body) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  return r.json();
+}
+
+function updateUI(snap) {
+  st.snap = snap;
+  drawRgb(document.getElementById("curCam"), snap.hd);
+  drawRgb(document.getElementById("curModelIn"), snap.model_in);
+  document.getElementById("stepInfo").textContent = `Step ${snap.step} (${st.mode === "jepa" ? "Hybrid JEPA" : "LiDAR Baseline"})`;
+
+  // Trap banner
+  const b = document.getElementById("trapBanner");
+  b.className = "trap-banner";
+  if (snap.cur_hazards.wedge) { b.textContent = "WEDGED UNDER SOFA OVERHANG (Bumper=OFF!)"; b.classList.add("show", "wedge"); }
+  else if (snap.cur_hazards.tangle) { b.textContent = "CABLE/SOCK BRUSH ENTANGLEMENT!"; b.classList.add("show", "tangle"); }
+  else if (snap.cur_hazards.slip) { b.textContent = "LOOSE RUG BUNCHING / WHEEL SLIP!"; b.classList.add("show", "slip"); }
+
+  // Proprioception gauges
+  const pr = snap.proprio;
+  document.getElementById("gSlip").textContent = pr.slip.toFixed(2);
+  document.getElementById("gbSlip").style.width = `${Math.min(100, pr.slip * 100)}%`;
+  document.getElementById("gBrush").textContent = pr.i_brush.toFixed(2);
+  document.getElementById("gbBrush").style.width = `${Math.min(100, pr.i_brush * 100)}%`;
+  const wVal = Math.max(pr.i_wheel, pr.imu_pitch);
+  document.getElementById("gWedge").textContent = wVal.toFixed(2);
+  document.getElementById("gbWedge").style.width = `${Math.min(100, wVal * 100)}%`;
+  document.getElementById("gBump").textContent = pr.bump > 0.5 ? "HIT" : "OFF";
+  document.getElementById("gbBump").style.width = pr.bump > 0.5 ? "100%" : "0%";
+
+  // Live scores
+  document.getElementById("sCov").textContent = `${snap.coverage_pct.toFixed(1)}%`;
+  document.getElementById("sTraps").textContent = snap.total_traps;
+  document.getElementById("sTraps").style.color = snap.total_traps === 0 ? "#34d399" : "#fb7185";
+  document.getElementById("sWedges").textContent = snap.counts.wedges;
+  document.getElementById("sTangles").textContent = snap.counts.tangles;
+  document.getElementById("sSlips").textContent = snap.counts.slips;
+
+  // 6-step JEPA predicted hazard strip
+  const hc = document.getElementById("horizonCols");
+  const list = (snap.plan && snap.plan.pred_hazards) ? snap.plan.pred_hazards : Array(6).fill(snap.cur_pred_hazards);
+  document.getElementById("planMsBadge").textContent = snap.plan ? `CEM ${snap.plan.plan_ms} ms` : "Live s₀ readout";
+  hc.innerHTML = list.map((h, i) => `
+    <div class="h-col">
+      <div class="h-bar-stack">
+        <div style="height:${Math.round(h.slip*100)}%;background:var(--amber)" title="Slip ${h.slip}"></div>
+        <div style="height:${Math.round(h.tangle*100)}%;background:var(--red)" title="Tangle ${h.tangle}"></div>
+        <div style="height:${Math.round(h.wedge*100)}%;background:var(--purple)" title="Wedge ${h.wedge}"></div>
+      </div>
+      <span>t+${i+1}</span>
+    </div>
+  `).join("");
+
+  drawApartmentMap();
+}
+
+function drawApartmentMap() {
+  if (!st.info || !st.snap) return;
+  const c = document.getElementById("aptMap");
+  const ctx = c.getContext("2d");
+  const W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const sc = st.info.scene;
+  const half = sc.room_half;
+  const pad = 22;
+  const size = Math.min(W - pad * 2, H - pad * 2);
+  const ox = (W - size) / 2;
+  const oy = (H - size) / 2;
+  const toX = x => ox + ((x + half) / (2 * half)) * size;
+  const toY = y => oy + ((half - y) / (2 * half)) * size;
+  const scPx = r => (r / (2 * half)) * size;
+
+  // 1. 16x16 Coverage grid
+  const grid = st.snap.grid;
+  const gn = grid.length;
+  const cs = size / gn;
+  for (let r = 0; r < gn; r++) {
+    for (let col = 0; col < gn; col++) {
+      const v = grid[r][col];
+      ctx.fillStyle = v === 2 ? "#1e293b" : (v === 3 ? "rgba(217, 119, 6, 0.35)" : (v === 1 ? "#15362b" : "#101725"));
+      ctx.fillRect(ox + col * cs, oy + r * cs, cs - 0.6, cs - 0.6);
+    }
+  }
+
+  // Room walls
+  ctx.strokeStyle = "#475569";
+  ctx.lineWidth = 3;
+  ctx.strokeRect(ox, oy, size, size);
+
+  // 2. Loose Fringed Rug (Trap B)
+  const rx0 = toX(sc.rug_min[0]), rx1 = toX(sc.rug_max[0]);
+  const ry0 = toY(sc.rug_max[1]), ry1 = toY(sc.rug_min[1]);
+  ctx.fillStyle = "rgba(217, 70, 79, 0.25)";
+  ctx.strokeStyle = "#fb7185";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([4, 3]);
+  ctx.fillRect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+  ctx.strokeRect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+  ctx.setLineDash([]);
+  ctx.fillStyle = "#fda4af";
+  ctx.font = "10px ui-monospace, monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("LOOSE RUG (SLIP)", (rx0 + rx1) / 2, (ry0 + ry1) / 2 + 3);
+
+  // 3. Solid Full-Height Furniture (LiDAR-visible)
+  const sx0 = toX(sc.solid_min[0]), sx1 = toX(sc.solid_max[0]);
+  const sy0 = toY(sc.solid_max[1]), sy1 = toY(sc.solid_min[1]);
+  ctx.fillStyle = "#334155";
+  ctx.strokeStyle = "#94a3b8";
+  ctx.lineWidth = 2;
+  ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+  ctx.strokeRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+  ctx.fillStyle = "#e2e8f0";
+  ctx.fillText("SOLID", (sx0 + sx1) / 2, (sy0 + sy1) / 2 + 3);
+
+  // 4. Low Sofa Overhang (Trap A — LiDAR shoots right under it!)
+  const ovx0 = toX(sc.overhang_min[0]), ovx1 = toX(sc.overhang_max[0]);
+  const ovy0 = toY(sc.overhang_max[1]), ovy1 = toY(sc.overhang_min[1]);
+  ctx.fillStyle = "rgba(168, 85, 247, 0.24)";
+  ctx.strokeStyle = "#c084fc";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([6, 3]);
+  ctx.fillRect(ovx0, ovy0, ovx1 - ovx0, ovy1 - ovy0);
+  ctx.strokeRect(ovx0, ovy0, ovx1 - ovx0, ovy1 - ovy0);
+  ctx.setLineDash([]);
+  ctx.fillStyle = "#e9d5ff";
+  ctx.fillText("LOW SOFA OVERHANG", (ovx0 + ovx1) / 2, (ovy0 + ovy1) / 2 - 2);
+  ctx.fillText("(z=9.2cm · WEDGE)", (ovx0 + ovx1) / 2, (ovy0 + ovy1) / 2 + 11);
+
+  // 5. Floor Clutter (Trap C — Cables / Socks)
+  for (const cl of sc.clutter) {
+    ctx.beginPath();
+    ctx.arc(toX(cl.x), toY(cl.y), scPx(cl.r), 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${Math.round(cl.rgb[0]*255)},${Math.round(cl.rgb[1]*255)},${Math.round(cl.rgb[2]*255)},0.38)`;
+    ctx.fill();
+    ctx.strokeStyle = `rgb(${Math.round(cl.rgb[0]*255)},${Math.round(cl.rgb[1]*255)},${Math.round(cl.rgb[2]*255)})`;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  }
+
+  // 6. 2D LiDAR rays (visually demonstrates LiDAR passing straight through rug, cables & sofa overhang!)
+  const p = st.snap.pose;
+  const rx = toX(p.x), ry = toY(p.y);
+  if (document.getElementById("chkLidar").checked && st.snap.lidar_rays) {
+    ctx.strokeStyle = "rgba(251, 113, 133, 0.16)";
+    ctx.lineWidth = 1;
+    for (const ray of st.snap.lidar_rays) {
+      ctx.beginPath();
+      ctx.moveTo(rx, ry);
+      ctx.lineTo(toX(ray.x), toY(ray.y));
+      ctx.stroke();
+    }
+  }
+
+  // 7. SLAM Frontier Waypoint
+  const wp = st.snap.waypoint;
+  ctx.beginPath();
+  ctx.arc(toX(wp.x), toY(wp.y), 5, 0, Math.PI * 2);
+  ctx.strokeStyle = "#34d399";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // 8. Flown path
+  if (st.snap.path && st.snap.path.length > 1) {
+    ctx.beginPath();
+    st.snap.path.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(toX(pt.x), toY(pt.y));
+      else ctx.lineTo(toX(pt.x), toY(pt.y));
+    });
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.72)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // 9. JEPA 8-Step Planned CEM Arc (colored cyan->red by predicted hazard)
+  if (st.snap.plan && st.snap.plan.arc) {
+    const arc = st.snap.plan.arc;
+    for (let i = 1; i < arc.length; i++) {
+      ctx.beginPath();
+      ctx.moveTo(toX(arc[i-1].x), toY(arc[i-1].y));
+      ctx.lineTo(toX(arc[i].x), toY(arc[i].y));
+      ctx.strokeStyle = arc[i].risk > 0.35 ? "#fb7185" : "#38bdf8";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+  }
+
+  // 10. Robot disc + camera FOV cone
+  const halfFov = (88 * Math.PI / 180) * 0.5;
+  ctx.beginPath();
+  ctx.moveTo(rx, ry);
+  ctx.arc(rx, ry, 42, -p.yaw - halfFov, -p.yaw + halfFov);
+  ctx.closePath();
+  ctx.fillStyle = "rgba(56, 189, 248, 0.20)";
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.arc(rx, ry, scPx(sc.robot_r), 0, Math.PI * 2);
+  ctx.fillStyle = "#1e293b";
+  ctx.fill();
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  // Heading indicator
+  ctx.beginPath();
+  ctx.moveTo(rx, ry);
+  ctx.lineTo(rx + Math.cos(-p.yaw) * scPx(sc.robot_r), ry + Math.sin(-p.yaw) * scPx(sc.robot_r));
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+}
+
+function stopRun() {
+  st.running = false;
+  const b = document.getElementById("btnRun");
+  b.textContent = "Run Autonomous Clean (180 steps)";
+  b.classList.remove("running");
+}
+
+async function doStepAuto() {
+  if (st.busy) return;
+  st.busy = true;
+  try {
+    const snap = await post("/api/step_auto", { mode: st.mode });
+    updateUI(snap);
+  } finally {
+    st.busy = false;
+  }
+}
+
+async function runLoop() {
+  st.running = true;
+  const b = document.getElementById("btnRun");
+  b.textContent = "Stop Cleaning";
+  b.classList.add("running");
+  while (st.running && st.snap && st.snap.step < 180) {
+    await doStepAuto();
+    await new Promise(r => setTimeout(r, 40));
+  }
+  stopRun();
+}
+
+async function resetSim(startPose) {
+  stopRun();
+  if (startPose) st.startPreset = startPose;
+  const snap = await post("/api/reset", { start: st.startPreset });
+  updateUI(snap);
+}
+
+function setMode(m) {
+  st.mode = m;
+  document.getElementById("modeJepa").classList.toggle("active", m === "jepa");
+  document.getElementById("modeLidar").classList.toggle("active", m === "lidar");
+  resetSim();
+}
+
+async function init() {
+  const res = await fetch("/api/info");
+  st.info = await res.json();
+  const m = st.info.metrics;
+  document.getElementById("headerBadges").innerHTML = `
+    <span class="badge">Params <b>${(st.info.params/1000).toFixed(0)}K</b></span>
+    <span class="badge good">5-Step Hazard Acc <b>${(m.acc_any_hazard_k5*100).toFixed(1)}%</b> (Wedge F1=${m.f1_wedge_k5})</span>
+    <span class="badge bad">LiDAR Traps <b>${m.lidar_traps}</b></span>
+    <span class="badge good">JEPA Traps <b>${m.jepa_traps}</b> (${m.jepa_coverage}% cov)</span>
+  `;
+
+  document.getElementById("benchBody").innerHTML = `
+    <tr>
+      <td style="color:var(--red);font-weight:700">Q10-Style 2D LiDAR Baseline</td>
+      <td>${m.lidar_coverage.toFixed(1)}%</td>
+      <td style="color:var(--red);font-weight:700">${m.lidar_traps}</td>
+      <td>${m.lidar_wedges}</td>
+      <td>${m.lidar_tangles}</td>
+      <td>${m.lidar_slips}</td>
+    </tr>
+    <tr>
+      <td style="color:var(--green);font-weight:700">Hybrid SLAM + JEPA Local MPC</td>
+      <td style="color:var(--green);font-weight:700">${m.jepa_coverage.toFixed(1)}%</td>
+      <td style="color:var(--green);font-weight:700">${m.jepa_traps}</td>
+      <td>${m.jepa_wedges}</td>
+      <td>${m.jepa_tangles}</td>
+      <td>${m.jepa_slips}</td>
+    </tr>
+  `;
+
+  const pb = document.getElementById("presetBar");
+  st.info.presets.forEach(pr => {
+    const b = document.createElement("button");
+    b.className = "small";
+    b.textContent = pr.name;
+    b.title = pr.desc;
+    b.addEventListener("click", () => resetSim(pr.start));
+    pb.appendChild(b);
+  });
+
+  await resetSim(st.info.presets[0].start);
+}
+
+document.getElementById("modeJepa").addEventListener("click", () => setMode("jepa"));
+document.getElementById("modeLidar").addEventListener("click", () => setMode("lidar"));
+document.getElementById("btnRun").addEventListener("click", () => st.running ? stopRun() : runLoop());
+document.getElementById("btnStep").addEventListener("click", () => { stopRun(); doStepAuto(); });
+document.getElementById("btnReset").addEventListener("click", () => resetSim());
+document.getElementById("chkLidar").addEventListener("change", () => drawApartmentMap());
+
+window.addEventListener("keydown", async e => {
+  if (st.busy) return;
+  const k = e.key.toLowerCase();
+  let act = null;
+  if (k === "w" || k === "arrowup") act = [0.85, 0];
+  else if (k === "s" || k === "arrowdown") act = [-0.85, 0];
+  else if (k === "a" || k === "arrowleft") act = [0, 0.85];
+  else if (k === "d" || k === "arrowright") act = [0, -0.85];
+  if (!act) return;
+  e.preventDefault();
+  stopRun();
+  st.busy = true;
+  try { updateUI(await post("/api/step_manual", { action: act })); }
+  finally { st.busy = false; }
+});
+
+init();
+</script>
+</body>
+</html>
