@@ -346,6 +346,10 @@ class CoverageGrid:
         cleaned = int(np.sum(self.visited & self.safe_cleanable_mask))
         return round(100.0 * cleaned / max(total, 1), 1)
 
+    def remaining_safe_cells(self) -> int:
+        rem = self.safe_cleanable_mask & (~self.visited) & (~self.jepa_hazard_mask) & (self.blacklist == 0)
+        return int(np.sum(rem))
+
     def next_waypoint(self, pose: RoombaPose, lookahead_cells: int = 5) -> tuple[float, float]:
         """Committed-frontier Dijkstra planner on the 16x16 SLAM grid.
         Solid LiDAR obstacles are impassable; JEPA-discovered hazard cells are skipped as targets

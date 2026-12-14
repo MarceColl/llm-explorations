@@ -91,11 +91,15 @@ class SimSession:
         lo = self.engine.renderer_model.render_one(self.pose)
         wp = self.grid.next_waypoint(self.pose)
         pr = [round(float(v), 3) for v in self.last_proprio.tolist()]
+        cov = self.grid.coverage_pct()
+        done = bool(cov >= 99.5 or self.grid.remaining_safe_cells() == 0 or self.grid.active_target is None)
         return {
             "step": self.step_count,
+            "done": done,
+            "remaining_safe": self.grid.remaining_safe_cells(),
             "pose": self.pose.as_dict(),
             "waypoint": {"x": round(wp[0], 3), "y": round(wp[1], 3)},
-            "coverage_pct": self.grid.coverage_pct(),
+            "coverage_pct": cov,
             "counts": dict(self.counts),
             "total_traps": self.counts["slips"] + self.counts["tangles"] + self.counts["wedges"] + self.counts["high_centers"],
             "proprio": {
@@ -117,7 +121,7 @@ class SimSession:
             "cur_pred_hazards": plan["cur_pred_hazards"] if plan else self._cur_pred_hazards(lo),
             "grid": self.grid.to_list(),
             "lidar_rays": scan_lidar_2d(self.pose, n_rays=36),
-            "path": self.path[-250:],
+            "path": self.path[-1200:],
             "hd": _rgb_to_payload(hd),
             "model_in": _rgb_to_payload(lo),
             "plan": plan,

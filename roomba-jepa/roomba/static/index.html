@@ -320,7 +320,8 @@
     </div>
 
     <div class="controls-row">
-      <button id="btnRun" class="primary">Run Autonomous Clean (180 steps)</button>
+      <button id="btnRunComplete" class="primary">Run Until Complete</button>
+      <button id="btnRun">Run 180 Steps</button>
       <button id="btnStep">Step 1×</button>
       <button id="btnReset">Reset Apartment</button>
     </div>
@@ -449,6 +450,7 @@ const st = {
   snap: null,
   mode: "jepa",
   running: false,
+  runMode: null,
   busy: false,
   startPreset: { x: -0.95, y: 0.92, yaw: -0.40 },
 };
@@ -706,9 +708,13 @@ function drawApartmentMap() {
 
 function stopRun() {
   st.running = false;
-  const b = document.getElementById("btnRun");
-  b.textContent = "Run Autonomous Clean (180 steps)";
-  b.classList.remove("running");
+  st.runMode = null;
+  const bAll = document.getElementById("btnRunComplete");
+  bAll.textContent = "Run Until Complete";
+  bAll.classList.remove("running");
+  const b180 = document.getElementById("btnRun");
+  b180.textContent = "Run 180 Steps";
+  b180.classList.remove("running");
 }
 
 async function doStepAuto() {
@@ -722,14 +728,37 @@ async function doStepAuto() {
   }
 }
 
-async function runLoop() {
+async function runLoop(untilComplete) {
+  if (st.running) { stopRun(); return; }
   st.running = true;
-  const b = document.getElementById("btnRun");
-  b.textContent = "Stop Cleaning";
-  b.classList.add("running");
-  while (st.running && st.snap && st.snap.step < 180) {
+  st.runMode = untilComplete ? "complete" : "180";
+  const activeBtn = document.getElementById(untilComplete ? "btnRunComplete" : "btnRun");
+  activeBtn.textContent = "Stop Cleaning";
+  activeBtn.classList.add("running");
+
+  const startStep = st.snap ? st.snap.step : 0;
+  const maxSteps = untilComplete ? startStep + 1200 : startStep + 180;
+  let lastCov = st.snap ? st.snap.coverage_pct : 0;
+  let staleSteps = 0;
+
+  while (st.running && st.snap && st.snap.step < maxSteps) {
     await doStepAuto();
-    await new Promise(r => setTimeout(r, 40));
+    if (!st.snap) break;
+    if (st.snap.done) {
+      document.getElementById("stepInfo").textContent = `Complete! ${st.snap.coverage_pct.toFixed(1)}% cleaned in ${st.snap.step} steps (${st.snap.total_traps} traps)`;
+      break;
+    }
+    if (st.snap.coverage_pct > lastCov + 0.05) {
+      lastCov = st.snap.coverage_pct;
+      staleSteps = 0;
+    } else {
+      staleSteps += 1;
+    }
+    if (untilComplete && staleSteps >= 120) {
+      document.getElementById("stepInfo").textContent = `Stopped (stalled at ${st.snap.coverage_pct.toFixed(1)}% after ${st.snap.step} steps, ${st.snap.total_traps} traps)`;
+      break;
+    }
+    await new Promise(r => setTimeout(r, untilComplete ? 15 : 40));
   }
   stopRun();
 }
@@ -796,7 +825,8 @@ async function init() {
 
 document.getElementById("modeJepa").addEventListener("click", () => setMode("jepa"));
 document.getElementById("modeLidar").addEventListener("click", () => setMode("lidar"));
-document.getElementById("btnRun").addEventListener("click", () => st.running ? stopRun() : runLoop());
+document.getElementById("btnRunComplete").addEventListener("click", () => runLoop(true));
+document.getElementById("btnRun").addEventListener("click", () => runLoop(false));
 document.getElementById("btnStep").addEventListener("click", () => { stopRun(); doStepAuto(); });
 document.getElementById("btnReset").addEventListener("click", () => resetSim());
 document.getElementById("chkLidar").addEventListener("change", () => drawApartmentMap());
