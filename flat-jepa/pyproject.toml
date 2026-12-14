@@ -1,0 +1,20 @@
+[project]
+name = "flat-jepa"
+version = "0.1.0"
+description = "Multi-room procedural flat simulator (doors, moving pets, pushable clutter, 4 LiDAR-blind traps) + Recurrent Spatial JEPA (8x8x16) & 32x32 Bayesian SLAM"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx>=0.20.0",
+    "numpy>=1.26.0",
+]
+
+[project.scripts]
+flat-jepa = "flat.server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["flat"]

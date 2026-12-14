@@ -1,0 +1,797 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Flat-JEPA — Multi-Room Procedural Flat + Recurrent Spatial JEPA</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #111827;
+    --panel2: #172033;
+    --border: #243047;
+    --text: #e5edf8;
+    --muted: #8ea0bc;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #fb7185;
+    --purple: #c084fc;
+    --orange: #fb923c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    background: #0d1320;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 16px; font-weight: 700; }
+  .brand span { color: var(--muted); font-size: 12px; }
+  .badges { display: flex; gap: 8px; flex-wrap: wrap; }
+  .badge {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .badge b { color: var(--text); font-weight: 600; }
+  .badge.good b { color: var(--green); }
+  .badge.bad b { color: var(--red); }
+
+  main {
+    display: grid;
+    grid-template-columns: minmax(430px, 1fr) minmax(490px, 1.2fr);
+    gap: 14px;
+    padding: 14px 16px 20px;
+    max-width: 1520px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1050px) { main { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 700;
+  }
+
+  .vis-row {
+    display: grid;
+    grid-template-columns: 1.55fr 1fr;
+    gap: 10px;
+    align-items: stretch;
+  }
+  .cam-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 9px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: #060911;
+  }
+  .cam-wrap canvas.main-cam {
+    width: 100%;
+    height: 100%;
+    display: block;
+    image-rendering: pixelated;
+  }
+  .cam-inset {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    width: 58px;
+    height: 58px;
+    border: 1px solid rgba(56, 189, 248, 0.8);
+    border-radius: 5px;
+    image-rendering: pixelated;
+  }
+  .cam-inset-tag {
+    position: absolute;
+    right: 6px;
+    bottom: 66px;
+    font-size: 9px;
+    background: rgba(11, 15, 23, 0.85);
+    color: var(--accent);
+    padding: 1px 4px;
+    border-radius: 3px;
+  }
+  .trap-banner {
+    position: absolute;
+    left: 6px;
+    top: 6px;
+    font-size: 10px;
+    font-weight: 700;
+    padding: 3px 7px;
+    border-radius: 5px;
+    display: none;
+  }
+  .trap-banner.show { display: block; }
+  .trap-banner.wedge { background: rgba(192, 132, 252, 0.94); color: #0b0f17; }
+  .trap-banner.tangle { background: rgba(251, 113, 133, 0.94); color: #0b0f17; }
+  .trap-banner.slip { background: rgba(251, 191, 36, 0.94); color: #0b0f17; }
+  .trap-banner.hc { background: rgba(226, 232, 240, 0.95); color: #0b0f17; }
+  .trap-banner.pet { background: rgba(251, 146, 60, 0.95); color: #0b0f17; }
+
+  .latent-box {
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .latent-box canvas {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 6px;
+    image-rendering: pixelated;
+    border: 1px solid var(--border);
+  }
+  .latent-cap { font-size: 10px; color: var(--muted); text-align: center; }
+
+  .mode-bar { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .mode-btn {
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel2);
+    color: var(--muted);
+    font-weight: 700;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .mode-btn.active.jepa { background: rgba(52, 211, 153, 0.16); border-color: var(--green); color: var(--green); }
+  .mode-btn.active.lidar { background: rgba(251, 113, 133, 0.16); border-color: var(--red); color: var(--red); }
+
+  .controls-row { display: flex; flex-wrap: wrap; gap: 7px; align-items: center; }
+  button {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { background: #202c44; }
+  button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+  button.primary.running, button.running { background: #be123c; border-color: #fb7185; color: #fff; }
+  button.accent { border-color: rgba(52, 211, 153, 0.5); color: var(--green); }
+  button.small { padding: 4px 8px; font-size: 11px; }
+
+  .doors-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+  }
+  .door-btn {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 5px 8px;
+    font-size: 11px;
+  }
+  .door-tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-weight: 700;
+  }
+  .door-tag.open { background: rgba(52, 211, 153, 0.2); color: var(--green); }
+  .door-tag.ajar { background: rgba(251, 191, 36, 0.2); color: var(--amber); }
+  .door-tag.closed { background: rgba(251, 113, 133, 0.2); color: var(--red); }
+
+  .horizon-strip {
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+  .h-cols { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 6px; }
+  .h-col { display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 9px; color: var(--muted); }
+  .h-bar-stack {
+    width: 100%;
+    height: 42px;
+    background: #141e31;
+    border-radius: 4px;
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    padding: 2px;
+  }
+  .h-bar-stack div { flex: 1; border-radius: 2px; min-height: 2px; }
+
+  .map-canvas {
+    width: 100%;
+    height: 440px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: #090e18;
+    display: block;
+  }
+  .legend { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }
+  .legend span { display: inline-flex; align-items: center; gap: 4px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+  .score-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; }
+  .sbox {
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 7px;
+    font-variant-numeric: tabular-nums;
+  }
+  .sbox .sl { font-size: 9px; color: var(--muted); text-transform: uppercase; }
+  .sbox .sv { font-size: 15px; font-weight: 700; margin-top: 2px; }
+
+  .bench-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+    background: #0d1320;
+    border-radius: 7px;
+    overflow: hidden;
+    font-variant-numeric: tabular-nums;
+  }
+  .bench-table th, .bench-table td { padding: 5px 7px; border-bottom: 1px solid var(--border); text-align: left; }
+  .bench-table th { color: var(--muted); font-size: 10px; text-transform: uppercase; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Flat-JEPA</h1>
+    <span>4-Room Procedural Flat (doors, roaming pets, pushable clutter, 4 static traps) · Recurrent Spatial JEPA (8×8×16) + 32×32 Bayesian SLAM</span>
+  </div>
+  <div class="badges" id="headerBadges"><span class="badge">Loading…</span></div>
+</header>
+
+<main>
+  <!-- LEFT: Camera + 8x8 Spatial Latent + Controls + Live Doors + Hazard Strip -->
+  <section class="card">
+    <div class="card-title">
+      <span>Floor-Level Camera &amp; 8×8 Spatial Latent Belief State</span>
+      <span id="stepInfo" style="color:var(--accent)">Step 0</span>
+    </div>
+
+    <div class="vis-row">
+      <div class="cam-wrap">
+        <canvas id="curCam" class="main-cam" width="128" height="128"></canvas>
+        <div id="trapBanner" class="trap-banner"></div>
+        <span class="cam-inset-tag">JEPA 64×64</span>
+        <canvas id="curModelIn" class="cam-inset" width="64" height="64"></canvas>
+      </div>
+      <div class="latent-box">
+        <div class="card-title" style="font-size:10px"><span>8×8 Spatial Belief Energy</span></div>
+        <canvas id="latentMap" width="8" height="8"></canvas>
+        <div class="latent-cap">Recurrent <code>s_t ∈ ℝ<sup>8×8×16</sup></code><br>Tracks moving pets &amp; thin rails per patch</div>
+      </div>
+    </div>
+
+    <div class="mode-bar">
+      <button id="modeJepa" class="mode-btn active jepa">Hybrid Bayesian SLAM + Recurrent JEPA</button>
+      <button id="modeLidar" class="mode-btn lidar">Q10-Style 2D LiDAR Baseline</button>
+    </div>
+
+    <div class="controls-row">
+      <button id="btnRunComplete" class="primary">Run Until Complete</button>
+      <button id="btnRun250">Run 250 Steps</button>
+      <button id="btnStep">Step 1×</button>
+      <button id="btnReset">Reset</button>
+      <button id="btnNewFlat" class="accent">New Unseen Random Flat</button>
+    </div>
+
+    <div class="controls-row" id="presetBar"></div>
+
+    <div class="card-title">
+      <span>Live Interior Doors — Click Any Door Mid-Run (Open / Ajar / Closed)</span>
+    </div>
+    <div class="doors-grid" id="doorsGrid"></div>
+
+    <div class="horizon-strip">
+      <div class="card-title">
+        <span>JEPA 5-Step Open-Loop Predicted Hazard Lookahead (Zero Future Frames)</span>
+        <span id="planMsBadge">—</span>
+      </div>
+      <div class="h-cols" id="horizonCols"></div>
+      <div style="display:flex;gap:10px;margin-top:6px;font-size:10px;color:var(--muted);flex-wrap:wrap">
+        <span><i class="dot" style="background:var(--amber)"></i> Rug</span>
+        <span><i class="dot" style="background:var(--red)"></i> Cable</span>
+        <span><i class="dot" style="background:var(--purple)"></i> Overhang</span>
+        <span><i class="dot" style="background:#e2e8f0"></i> Flush Rail</span>
+        <span><i class="dot" style="background:var(--orange)"></i> Moving Pet</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- RIGHT: 4-Room Flat Map + 32x32 Bayesian Costmap + Scorecard -->
+  <section class="card">
+    <div class="card-title">
+      <span id="flatTitle">4-Room Procedural Flat (32×32 Bayesian Costmap + Boustrophedon SLAM)</span>
+      <div style="display:flex;gap:10px;font-weight:500">
+        <label style="cursor:pointer"><input type="checkbox" id="chkLidar" checked /> 2D LiDAR</label>
+        <label style="cursor:pointer"><input type="checkbox" id="chkBayes" checked /> Bayesian Costmap</label>
+      </div>
+    </div>
+
+    <canvas id="flatMap" class="map-canvas" width="580" height="440"></canvas>
+
+    <div class="legend">
+      <span><i class="dot" style="background:#15362b"></i>Cleaned</span>
+      <span><i class="dot" style="background:#ea580c"></i>Static Bayesian Cost</span>
+      <span><i class="dot" style="background:#06b6d4"></i>Decaying Pet Ripple</span>
+      <span><i class="dot" style="background:#f97316"></i>Roaming Pets</span>
+      <span><i class="dot" style="background:#a855f7"></i>Overhang</span>
+      <span><i class="dot" style="background:#cbd5e1"></i>2.2cm Rail</span>
+      <span><i class="dot" style="background:#92400e"></i>Hinged Doors</span>
+    </div>
+
+    <div class="score-grid">
+      <div class="sbox"><div class="sl">Safe Cov</div><div class="sv" id="sCov" style="color:var(--green)">0%</div></div>
+      <div class="sbox"><div class="sl">Traps</div><div class="sv" id="sTraps">0</div></div>
+      <div class="sbox"><div class="sl">Wedges</div><div class="sv" id="sWedges" style="color:var(--purple)">0</div></div>
+      <div class="sbox"><div class="sl">Tangles</div><div class="sv" id="sTangles" style="color:var(--red)">0</div></div>
+      <div class="sbox"><div class="sl">Slips</div><div class="sv" id="sSlips" style="color:var(--amber)">0</div></div>
+      <div class="sbox"><div class="sl">Rail HC</div><div class="sv" id="sRails" style="color:#e2e8f0">0</div></div>
+      <div class="sbox"><div class="sl">Pet Hits</div><div class="sv" id="sPets" style="color:var(--orange)">0</div></div>
+    </div>
+
+    <div class="card-title" style="margin-top:2px">
+      <span>Zero-Shot 250-Step Avg Across 3 UNSEEN Randomized 4-Room Flats (Seeds 9901–9903)</span>
+    </div>
+    <table class="bench-table">
+      <thead>
+        <tr><th>Controller</th><th>Safe Cov</th><th>Traps</th><th>Wedge</th><th>Tangle</th><th>Slip</th><th>Rail</th><th>Pet</th></tr>
+      </thead>
+      <tbody id="benchBody"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const st = {
+  info: null,
+  snap: null,
+  mode: "jepa",
+  seed: 9901,
+  running: false,
+  busy: false,
+};
+
+function drawRgb(canvas, payload) {
+  if (!payload) return;
+  const { w, h, rgb_b64 } = payload;
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  const bin = atob(rgb_b64);
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+  for (let i = 0, j = 0; i < bin.length; i += 3, j += 4) {
+    d[j] = bin.charCodeAt(i); d[j+1] = bin.charCodeAt(i+1); d[j+2] = bin.charCodeAt(i+2); d[j+3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function drawLatentEnergy(grid8) {
+  if (!grid8) return;
+  const c = document.getElementById("latentMap");
+  const ctx = c.getContext("2d");
+  const img = ctx.createImageData(8, 8);
+  const d = img.data;
+  for (let r = 0; r < 8; r++) {
+    for (let col = 0; col < 8; col++) {
+      const v = Math.max(0, Math.min(1, grid8[r][col]));
+      const idx = (r * 8 + col) * 4;
+      d[idx] = Math.round(15 + v * 240);
+      d[idx+1] = Math.round(25 + Math.sin(v * Math.PI) * 195);
+      d[idx+2] = Math.round(55 + (1 - v) * 160);
+      d[idx+3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+async function post(url, body) {
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body || {}),
+  });
+  return r.json();
+}
+
+function updateUI(snap) {
+  st.snap = snap;
+  drawRgb(document.getElementById("curCam"), snap.hd);
+  drawRgb(document.getElementById("curModelIn"), snap.model_in);
+  drawLatentEnergy(snap.spatial_energy);
+  document.getElementById("stepInfo").textContent = `Step ${snap.step} · Flat #${snap.seed} (${st.mode === "jepa" ? "Recurrent JEPA" : "LiDAR"})`;
+  document.getElementById("flatTitle").textContent = `4-Room Unseen Flat #${snap.seed} (32×32 Bayesian SLAM + Boustrophedon)`;
+
+  const b = document.getElementById("trapBanner");
+  b.className = "trap-banner";
+  if (snap.cur_hazards.pet) { b.textContent = "MOVING PET SAFETY STOP!"; b.classList.add("show", "pet"); }
+  else if (snap.cur_hazards.high_center) { b.textContent = "HIGH-CENTERED ON 2.2cm FLUSH RAIL!"; b.classList.add("show", "hc"); }
+  else if (snap.cur_hazards.wedge) { b.textContent = "WEDGED UNDER LOW SOFA OVERHANG!"; b.classList.add("show", "wedge"); }
+  else if (snap.cur_hazards.tangle) { b.textContent = "CABLE/SOCK BRUSH ENTANGLEMENT!"; b.classList.add("show", "tangle"); }
+  else if (snap.cur_hazards.slip) { b.textContent = "LOOSE RUG BUNCHING / WHEEL SLIP!"; b.classList.add("show", "slip"); }
+
+  document.getElementById("sCov").textContent = `${snap.coverage_pct.toFixed(1)}%`;
+  document.getElementById("sTraps").textContent = snap.total_traps;
+  document.getElementById("sTraps").style.color = snap.total_traps === 0 ? "#34d399" : "#fb7185";
+  document.getElementById("sWedges").textContent = snap.counts.wedges;
+  document.getElementById("sTangles").textContent = snap.counts.tangles;
+  document.getElementById("sSlips").textContent = snap.counts.slips;
+  document.getElementById("sRails").textContent = snap.counts.rails;
+  document.getElementById("sPets").textContent = snap.counts.pets;
+
+  // Live door buttons
+  const dg = document.getElementById("doorsGrid");
+  dg.innerHTML = snap.scene.doors.map(d => `
+    <button class="door-btn" data-door="${d.id}">
+      <span>${d.name}</span>
+      <span class="door-tag ${d.state}">${d.state.toUpperCase()} ${Math.round(d.angle_deg)}°</span>
+    </button>
+  `).join("");
+  dg.querySelectorAll("[data-door]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (st.busy) return;
+      st.busy = true;
+      try { updateUI(await post("/api/toggle_door", { door_id: Number(btn.dataset.door) })); }
+      finally { st.busy = false; }
+    });
+  });
+
+  // 5-step JEPA hazard lookahead strip
+  const hc = document.getElementById("horizonCols");
+  const list = (snap.plan && snap.plan.pred_hazards) ? snap.plan.pred_hazards : Array(5).fill(snap.cur_pred_hazards);
+  document.getElementById("planMsBadge").textContent = snap.plan ? `CEM ${snap.plan.plan_ms} ms` : "Belief s_t readout";
+  hc.innerHTML = list.map((h, i) => `
+    <div class="h-col">
+      <div class="h-bar-stack">
+        <div style="height:${Math.round(h.slip*100)}%;background:var(--amber)" title="Rug ${h.slip}"></div>
+        <div style="height:${Math.round(h.tangle*100)}%;background:var(--red)" title="Cable ${h.tangle}"></div>
+        <div style="height:${Math.round(h.wedge*100)}%;background:var(--purple)" title="Overhang ${h.wedge}"></div>
+        <div style="height:${Math.round(h.high_center*100)}%;background:#e2e8f0" title="Rail ${h.high_center}"></div>
+        <div style="height:${Math.round(h.pet*100)}%;background:var(--orange)" title="Pet ${h.pet}"></div>
+      </div>
+      <span>t+${i+1}</span>
+    </div>
+  `).join("");
+
+  drawFlatMap();
+}
+
+function drawFlatMap() {
+  if (!st.snap) return;
+  const c = document.getElementById("flatMap");
+  const ctx = c.getContext("2d");
+  const W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const sc = st.snap.scene;
+  const half = sc.flat_half;
+  const pad = 18;
+  const size = Math.min(W - pad * 2, H - pad * 2);
+  const ox = (W - size) / 2;
+  const oy = (H - size) / 2;
+  const toX = x => ox + ((x + half) / (2 * half)) * size;
+  const toY = y => oy + ((half - y) / (2 * half)) * size;
+  const scPx = r => (r / (2 * half)) * size;
+
+  // 1. 32x32 Coverage + Continuous Bayesian Static & Dynamic Costmap
+  const { cells, static_p, dynamic_p } = st.snap.grid;
+  const gn = cells.length;
+  const cs = size / gn;
+  const showBayes = document.getElementById("chkBayes").checked;
+  for (let r = 0; r < gn; r++) {
+    for (let col = 0; col < gn; col++) {
+      const v = cells[r][col];
+      ctx.fillStyle = v === 2 ? "#1e293b" : (v === 1 ? "#133529" : "#0e1523");
+      ctx.fillRect(ox + col * cs, oy + r * cs, cs - 0.3, cs - 0.3);
+      if (showBayes && v !== 2) {
+        const ps = static_p[r][col];
+        const pd = dynamic_p[r][col];
+        if (ps > 0.28) {
+          ctx.fillStyle = `rgba(234, 88, 12, ${Math.min(0.75, (ps - 0.20) * 0.9)})`;
+          ctx.fillRect(ox + col * cs, oy + r * cs, cs - 0.3, cs - 0.3);
+        }
+        if (pd > 0.25) {
+          ctx.fillStyle = `rgba(6, 182, 212, ${Math.min(0.75, (pd - 0.20) * 0.9)})`;
+          ctx.fillRect(ox + col * cs, oy + r * cs, cs - 0.3, cs - 0.3);
+        }
+      }
+    }
+  }
+
+  // Room labels
+  ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+  ctx.font = "bold 10px ui-monospace, monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("LIVING (NW)", toX(-1.0), toY(1.82));
+  ctx.fillText("OFFICE (NE)", toX(1.0), toY(1.82));
+  ctx.fillText("BEDROOM (SW)", toX(-1.0), toY(-1.86));
+  ctx.fillText("KITCHEN (SE)", toX(1.0), toY(-1.86));
+
+  // Exterior walls & 6 interior partition walls
+  ctx.strokeStyle = "#64748b"; ctx.lineWidth = 3;
+  ctx.strokeRect(ox, oy, size, size);
+  ctx.fillStyle = "#475569";
+  for (const b of sc.partitions) {
+    ctx.fillRect(toX(b[0]), toY(b[4]), toX(b[3]) - toX(b[0]), toY(b[1]) - toY(b[4]));
+  }
+
+  // 4 Hinged Doors (exact swing angle!)
+  for (const d of sc.doors) {
+    ctx.beginPath();
+    ctx.moveTo(toX(d.hx), toY(d.hy));
+    ctx.lineTo(toX(d.ex), toY(d.ey));
+    ctx.strokeStyle = d.state === "closed" ? "#fb7185" : (d.state === "ajar" ? "#fbbf24" : "#34d399");
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.beginPath(); ctx.arc(toX(d.hx), toY(d.hy), 3.5, 0, Math.PI * 2);
+    ctx.fillStyle = "#fff"; ctx.fill();
+  }
+
+  // Rug
+  const rg = sc.rug_rect;
+  ctx.fillStyle = "rgba(217, 70, 79, 0.24)"; ctx.strokeStyle = "#fb7185"; ctx.lineWidth = 1.6;
+  ctx.setLineDash([4, 3]);
+  ctx.fillRect(toX(rg[0]), toY(rg[3]), toX(rg[2]) - toX(rg[0]), toY(rg[1]) - toY(rg[3]));
+  ctx.strokeRect(toX(rg[0]), toY(rg[3]), toX(rg[2]) - toX(rg[0]), toY(rg[1]) - toY(rg[3]));
+  ctx.setLineDash([]);
+
+  // Solid Cabinet
+  const sb = sc.solid_box;
+  ctx.fillStyle = "#334155"; ctx.strokeStyle = "#94a3b8"; ctx.lineWidth = 1.5;
+  ctx.fillRect(toX(sb[0]), toY(sb[4]), toX(sb[3]) - toX(sb[0]), toY(sb[1]) - toY(sb[4]));
+  ctx.strokeRect(toX(sb[0]), toY(sb[4]), toX(sb[3]) - toX(sb[0]), toY(sb[1]) - toY(sb[4]));
+
+  // Low Sofa Overhang
+  const ob = sc.overhang_box;
+  ctx.fillStyle = "rgba(168, 85, 247, 0.26)"; ctx.strokeStyle = "#c084fc"; ctx.lineWidth = 1.8;
+  ctx.setLineDash([5, 3]);
+  ctx.fillRect(toX(ob[0]), toY(ob[4]), toX(ob[3]) - toX(ob[0]), toY(ob[1]) - toY(ob[4]));
+  ctx.strokeRect(toX(ob[0]), toY(ob[4]), toX(ob[3]) - toX(ob[0]), toY(ob[1]) - toY(ob[4]));
+  ctx.setLineDash([]);
+
+  // Flush Sled-Leg Floor Rail
+  const rb = sc.rail_box;
+  ctx.fillStyle = "#cbd5e1"; ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 1.2;
+  ctx.fillRect(toX(rb[0]), toY(rb[4]), Math.max(5, toX(rb[3]) - toX(rb[0])), Math.max(5, toY(rb[1]) - toY(rb[4])));
+
+  // Clutter (static cables solid ring, pushable toys dashed ring)
+  for (const cl of sc.clutter) {
+    ctx.beginPath();
+    ctx.arc(toX(cl.x), toY(cl.y), scPx(cl.r), 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${Math.round(cl.rgb[0]*255)},${Math.round(cl.rgb[1]*255)},${Math.round(cl.rgb[2]*255)},0.38)`;
+    ctx.fill();
+    ctx.strokeStyle = `rgb(${Math.round(cl.rgb[0]*255)},${Math.round(cl.rgb[1]*255)},${Math.round(cl.rgb[2]*255)})`;
+    ctx.lineWidth = cl.pushable ? 1.2 : 2.0;
+    if (cl.pushable) ctx.setLineDash([2, 2]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // Roaming Pets + velocity arrows!
+  for (const pt of sc.pets) {
+    const px = toX(pt.x), py = toY(pt.y);
+    ctx.beginPath(); ctx.arc(px, py, scPx(pt.r), 0, Math.PI * 2);
+    ctx.fillStyle = `rgb(${Math.round(pt.rgb[0]*255)},${Math.round(pt.rgb[1]*255)},${Math.round(pt.rgb[2]*255)})`;
+    ctx.fill();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.6; ctx.stroke();
+    // Velocity vector
+    ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(px + pt.vx * 180, py - pt.vy * 180);
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.6; ctx.stroke();
+  }
+
+  // 2D LiDAR Rays
+  const p = st.snap.pose;
+  const rx = toX(p.x), ry = toY(p.y);
+  if (document.getElementById("chkLidar").checked && st.snap.lidar_rays) {
+    ctx.strokeStyle = "rgba(251, 113, 133, 0.14)"; ctx.lineWidth = 1;
+    for (const ray of st.snap.lidar_rays) {
+      ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(toX(ray.x), toY(ray.y)); ctx.stroke();
+    }
+  }
+
+  // Waypoint
+  const wp = st.snap.waypoint;
+  ctx.beginPath(); ctx.arc(toX(wp.x), toY(wp.y), 4.5, 0, Math.PI * 2);
+  ctx.strokeStyle = "#34d399"; ctx.lineWidth = 2; ctx.stroke();
+
+  // Flown path
+  if (st.snap.path.length > 1) {
+    ctx.beginPath();
+    st.snap.path.forEach((pt, idx) => idx === 0 ? ctx.moveTo(toX(pt.x), toY(pt.y)) : ctx.lineTo(toX(pt.x), toY(pt.y)));
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.65)"; ctx.lineWidth = 1.6; ctx.stroke();
+  }
+
+  // JEPA 5-Step Planned CEM Arc
+  if (st.snap.plan && st.snap.plan.arc) {
+    const arc = st.snap.plan.arc;
+    for (let i = 1; i < arc.length; i++) {
+      ctx.beginPath(); ctx.moveTo(toX(arc[i-1].x), toY(arc[i-1].y)); ctx.lineTo(toX(arc[i].x), toY(arc[i].y));
+      ctx.strokeStyle = arc[i].risk > 0.35 ? "#fb7185" : "#38bdf8";
+      ctx.lineWidth = 2.8; ctx.stroke();
+    }
+  }
+
+  // Robot + FOV cone
+  const hf = (88 * Math.PI / 180) * 0.5;
+  ctx.beginPath(); ctx.moveTo(rx, ry); ctx.arc(rx, ry, 34, -p.yaw - hf, -p.yaw + hf); ctx.closePath();
+  ctx.fillStyle = "rgba(56, 189, 248, 0.22)"; ctx.fill();
+  ctx.beginPath(); ctx.arc(rx, ry, scPx(sc.robot_r), 0, Math.PI * 2);
+  ctx.fillStyle = "#1e293b"; ctx.fill(); ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 2.2; ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(rx, ry); ctx.lineTo(rx + Math.cos(-p.yaw) * scPx(sc.robot_r), ry + Math.sin(-p.yaw) * scPx(sc.robot_r));
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.stroke();
+}
+
+function stopRun() {
+  st.running = false;
+  document.getElementById("btnRunComplete").textContent = "Run Until Complete";
+  document.getElementById("btnRunComplete").classList.remove("running");
+  document.getElementById("btnRun250").textContent = "Run 250 Steps";
+  document.getElementById("btnRun250").classList.remove("running");
+}
+
+async function doStepAuto() {
+  if (st.busy) return;
+  st.busy = true;
+  try { updateUI(await post("/api/step_auto", { mode: st.mode })); }
+  finally { st.busy = false; }
+}
+
+async function runLoop(untilComplete) {
+  if (st.running) { stopRun(); return; }
+  st.running = true;
+  const btn = document.getElementById(untilComplete ? "btnRunComplete" : "btnRun250");
+  btn.textContent = "Stop Cleaning";
+  btn.classList.add("running");
+  const startStep = st.snap ? st.snap.step : 0;
+  const maxSteps = untilComplete ? startStep + 1400 : startStep + 250;
+  const recentPos = [];
+  while (st.running && st.snap && st.snap.step < maxSteps) {
+    await doStepAuto();
+    if (!st.snap) break;
+    if (st.snap.done) {
+      document.getElementById("stepInfo").textContent = `Complete! ${st.snap.coverage_pct.toFixed(1)}% in ${st.snap.step} steps (${st.snap.total_traps} traps)`;
+      break;
+    }
+    recentPos.push([st.snap.pose.x, st.snap.pose.y]);
+    if (recentPos.length > 60) recentPos.shift();
+    if (untilComplete && recentPos.length === 60) {
+      let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
+      for (const [px, py] of recentPos) {
+        if (px < minX) minX = px; if (px > maxX) maxX = px;
+        if (py < minY) minY = py; if (py > maxY) maxY = py;
+      }
+      if (Math.hypot(maxX - minX, maxY - minY) < 0.03) {
+        document.getElementById("stepInfo").textContent = `Physically Jammed @ step ${st.snap.step} (${st.snap.coverage_pct.toFixed(1)}%, ${st.snap.total_traps} traps)`;
+        break;
+      }
+    }
+    await new Promise(r => setTimeout(r, untilComplete ? 12 : 30));
+  }
+  stopRun();
+}
+
+async function resetFlat(seed) {
+  stopRun();
+  if (seed !== undefined) st.seed = seed;
+  updateUI(await post("/api/reset", { seed: st.seed }));
+}
+
+async function init() {
+  const res = await fetch("/api/info");
+  st.info = await res.json();
+  const m = st.info.metrics;
+  document.getElementById("headerBadges").innerHTML = `
+    <span class="badge">Params <b>${(st.info.params/1000).toFixed(0)}K</b> (8×8×16)</span>
+    <span class="badge good">Unseen 4-Step Hazard Acc <b>${(m.unseen_acc_any_k4*100).toFixed(1)}%</b></span>
+    <span class="badge bad">LiDAR Avg Traps <b>${m.lidar_traps}</b></span>
+    <span class="badge good">JEPA Avg Traps <b>${m.jepa_traps}</b></span>
+  `;
+
+  document.getElementById("benchBody").innerHTML = `
+    <tr>
+      <td style="color:var(--red);font-weight:700">Q10-Style 2D LiDAR</td>
+      <td>${m.lidar_cov.toFixed(1)}%</td>
+      <td style="color:var(--red);font-weight:700">${m.lidar_traps}</td>
+      <td>${m.lidar_wedges}</td><td>${m.lidar_tangles}</td><td>${m.lidar_slips}</td><td>${m.lidar_rails}</td><td>${m.lidar_pets}</td>
+    </tr>
+    <tr>
+      <td style="color:var(--green);font-weight:700">Hybrid Bayesian SLAM + Recurrent JEPA</td>
+      <td style="color:var(--green);font-weight:700">${m.jepa_cov.toFixed(1)}%</td>
+      <td style="color:var(--green);font-weight:700">${m.jepa_traps}</td>
+      <td>${m.jepa_wedges}</td><td>${m.jepa_tangles}</td><td>${m.jepa_slips}</td><td>${m.jepa_rails}</td><td>${m.jepa_pets}</td>
+    </tr>
+  `;
+
+  const pb = document.getElementById("presetBar");
+  st.info.presets.forEach(pr => {
+    const b = document.createElement("button");
+    b.className = "small";
+    b.textContent = pr.name;
+    b.title = pr.desc;
+    b.addEventListener("click", () => resetFlat(pr.seed));
+    pb.appendChild(b);
+  });
+
+  await resetFlat(9901);
+}
+
+document.getElementById("modeJepa").addEventListener("click", () => {
+  st.mode = "jepa";
+  document.getElementById("modeJepa").classList.add("active");
+  document.getElementById("modeLidar").classList.remove("active");
+  resetFlat();
+});
+document.getElementById("modeLidar").addEventListener("click", () => {
+  st.mode = "lidar";
+  document.getElementById("modeLidar").classList.add("active");
+  document.getElementById("modeJepa").classList.remove("active");
+  resetFlat();
+});
+document.getElementById("btnRunComplete").addEventListener("click", () => runLoop(true));
+document.getElementById("btnRun250").addEventListener("click", () => runLoop(false));
+document.getElementById("btnStep").addEventListener("click", () => { stopRun(); doStepAuto(); });
+document.getElementById("btnReset").addEventListener("click", () => resetFlat());
+document.getElementById("btnNewFlat").addEventListener("click", () => resetFlat(10000 + Math.floor(Math.random() * 89999)));
+document.getElementById("chkLidar").addEventListener("change", () => drawFlatMap());
+document.getElementById("chkBayes").addEventListener("change", () => drawFlatMap());
+
+window.addEventListener("keydown", async e => {
+  if (st.busy) return;
+  const k = e.key.toLowerCase();
+  let act = null;
+  if (k === "w" || k === "arrowup") act = [0.85, 0];
+  else if (k === "s" || k === "arrowdown") act = [-0.85, 0];
+  else if (k === "a" || k === "arrowleft") act = [0, 0.85];
+  else if (k === "d" || k === "arrowright") act = [0, -0.85];
+  if (!act) return;
+  e.preventDefault();
+  stopRun();
+  st.busy = true;
+  try { updateUI(await post("/api/step_manual", { action: act })); }
+  finally { st.busy = false; }
+});
+
+init();
+</script>
+</body>
+</html>
