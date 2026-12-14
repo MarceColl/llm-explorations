@@ -1,0 +1,20 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nav3d-jepa"
+version = "0.1.0"
+description = "First-person 3D camera simulator and pixel-only Spatial/Visual JEPA world model in MLX"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx>=0.20",
+    "numpy>=1.26",
+]
+
+[project.scripts]
+nav3d-jepa = "nav3d.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["nav3d"]

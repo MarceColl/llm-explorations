@@ -1,0 +1,1090 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Nav3D Visual JEPA — Pixel-Only 3D World Model</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --panel: #111827;
+    --panel2: #172033;
+    --border: #243047;
+    --text: #e5edf8;
+    --muted: #8ea0bc;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --magenta: #e879f9;
+    --red: #fb7185;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, system-ui, sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px;
+    background: #0d1320;
+    border-bottom: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand span {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .badges {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .badge {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .badge b { color: var(--text); font-weight: 600; }
+  .badge.good b { color: var(--green); }
+  .badge.cyan b { color: var(--accent); }
+
+  main {
+    display: grid;
+    grid-template-columns: minmax(440px, 1.15fr) minmax(420px, 1fr);
+    gap: 14px;
+    padding: 14px 16px 20px;
+    max-width: 1480px;
+    margin: 0 auto;
+  }
+  @media (max-width: 1000px) {
+    main { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 700;
+  }
+  .cams {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  .cam-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .cam-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .cam-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: #060911;
+  }
+  .cam-wrap.goal { border-color: rgba(52, 211, 153, 0.5); }
+  .cam-wrap canvas.main-cam {
+    width: 100%;
+    height: 100%;
+    display: block;
+    image-rendering: pixelated;
+  }
+  .cam-inset {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    width: 64px;
+    height: 64px;
+    border: 1px solid rgba(56, 189, 248, 0.8);
+    border-radius: 5px;
+    image-rendering: pixelated;
+    background: #000;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.7);
+  }
+  .cam-inset-tag {
+    position: absolute;
+    right: 8px;
+    bottom: 74px;
+    font-size: 9px;
+    background: rgba(11, 15, 23, 0.82);
+    color: var(--accent);
+    padding: 1px 5px;
+    border-radius: 3px;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+  }
+  .crosshair {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 14px;
+    height: 14px;
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+    opacity: 0.45;
+  }
+  .crosshair::before, .crosshair::after {
+    content: "";
+    position: absolute;
+    background: #fff;
+  }
+  .crosshair::before { left: 6px; top: 0; width: 2px; height: 14px; }
+  .crosshair::after { top: 6px; left: 0; height: 2px; width: 14px; }
+
+  .controls-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  button {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: #202c44; border-color: #3a4d70; }
+  button.primary {
+    background: #0284c7;
+    border-color: #38bdf8;
+    color: #fff;
+  }
+  button.primary:hover { background: #0369a1; }
+  button.primary.running {
+    background: #be123c;
+    border-color: #fb7185;
+  }
+  button.goal-btn {
+    border-color: rgba(52, 211, 153, 0.55);
+    color: var(--green);
+  }
+  button.small { padding: 4px 8px; font-size: 11px; font-weight: 500; }
+  button.active-tab {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .flight-pad {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    flex-wrap: wrap;
+  }
+  .dpad {
+    display: grid;
+    grid-template-columns: repeat(3, 44px);
+    gap: 4px;
+  }
+  .dpad button { padding: 6px 0; text-align: center; font-size: 11px; }
+  .zpad {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .zpad button { width: 88px; padding: 6px 0; font-size: 11px; }
+  .keys-hint {
+    color: var(--muted);
+    font-size: 11px;
+    max-width: 240px;
+  }
+  kbd {
+    background: var(--panel2);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    padding: 1px 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 10px;
+    color: var(--text);
+  }
+
+  .presets {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .preset-btn {
+    text-align: left;
+    padding: 7px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .preset-btn .pt { font-size: 12px; font-weight: 600; color: var(--text); }
+  .preset-btn .pd { font-size: 10px; font-weight: 400; color: var(--muted); }
+
+  .map-grid {
+    display: grid;
+    grid-template-columns: 1fr 78px;
+    gap: 10px;
+    align-items: stretch;
+  }
+  .map-canvas {
+    width: 100%;
+    height: 280px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #090e18;
+    display: block;
+  }
+  .legend {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  .metric-box {
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 9px;
+    font-variant-numeric: tabular-nums;
+  }
+  .metric-box .ml { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .metric-box .mv { font-size: 15px; font-weight: 700; margin-top: 2px; }
+
+  .pose-table {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+  .pose-table .lbl { color: var(--muted); font-family: inherit; font-size: 10px; text-transform: uppercase; margin-bottom: 2px; }
+
+  .act-bars {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+  }
+  .act-item {
+    background: #0d1320;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
+  }
+  .act-top {
+    display: flex;
+    justify-content: space-between;
+    font-size: 10px;
+    color: var(--muted);
+    margin-bottom: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .bar-track {
+    position: relative;
+    height: 6px;
+    background: #1e293b;
+    border-radius: 3px;
+    overflow: hidden;
+  }
+  .bar-mid {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: #475569;
+  }
+  .bar-fill {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    background: var(--accent);
+    border-radius: 3px;
+  }
+
+  .manifold-canvas {
+    width: 100%;
+    height: 220px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: #080c15;
+    cursor: grab;
+    display: block;
+  }
+  .manifold-canvas:active { cursor: grabbing; }
+  .note {
+    font-size: 11px;
+    color: var(--muted);
+    background: rgba(56, 189, 248, 0.06);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 7px;
+    padding: 8px 10px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Nav3D Visual JEPA</h1>
+    <span>Pixel-only 3D world model · 32×32 RGB → ℝ<sup>24</sup> · zero coordinates, zero pixel decoder</span>
+  </div>
+  <div class="badges" id="headerBadges">
+    <span class="badge">Loading model…</span>
+  </div>
+</header>
+
+<main>
+  <!-- LEFT: Cameras + Manual Flight + Visual JEPA Autonomous MPC -->
+  <section class="card">
+    <div class="card-title">
+      <span>First-Person 3D Raytraced Camera</span>
+      <span id="statusText" style="color:var(--accent)">Ready</span>
+    </div>
+
+    <div class="cams">
+      <div class="cam-box">
+        <div class="cam-label">
+          <span>Current Camera (128×128 HD)</span>
+          <span id="stepCounter">Step 0</span>
+        </div>
+        <div class="cam-wrap">
+          <canvas id="curCam" class="main-cam" width="128" height="128"></canvas>
+          <div class="crosshair"></div>
+          <span class="cam-inset-tag">JEPA 32×32</span>
+          <canvas id="curModelIn" class="cam-inset" width="32" height="32"></canvas>
+        </div>
+      </div>
+
+      <div class="cam-box">
+        <div class="cam-label">
+          <span style="color:var(--green)">Goal Camera Photo (ONLY goal input)</span>
+          <span id="goalCoordsLabel"></span>
+        </div>
+        <div class="cam-wrap goal">
+          <canvas id="goalCam" class="main-cam" width="128" height="128"></canvas>
+          <span class="cam-inset-tag" style="color:var(--green);border-color:rgba(52,211,153,.4)">s_goal 32×32</span>
+          <canvas id="goalModelIn" class="cam-inset" width="32" height="32" style="border-color:rgba(52,211,153,.8)"></canvas>
+        </div>
+      </div>
+    </div>
+
+    <div class="controls-row">
+      <button id="btnAuto" class="primary">Fly Autonomously (Visual JEPA MPC)</button>
+      <button id="btnStepPlan">Plan + Step 1×</button>
+      <button id="btnSetGoal" class="goal-btn">Capture View as Goal</button>
+      <button id="btnRandStart" class="small">Random Start</button>
+      <button id="btnRandGoal" class="small">Random Goal</button>
+      <button id="btnReset" class="small">Reset Path</button>
+    </div>
+
+    <div class="flight-pad">
+      <div class="dpad">
+        <div></div>
+        <button data-act="0.85,0,0">W · Fwd</button>
+        <div></div>
+        <button data-act="0,0.85,0">A · Left</button>
+        <button data-act="-0.85,0,0">S · Back</button>
+        <button data-act="0,-0.85,0">D · Right</button>
+      </div>
+      <div class="zpad">
+        <button data-act="0,0,0.85">E · Climb ↑</button>
+        <button data-act="0,0,-0.85">Q · Dive ↓</button>
+      </div>
+      <div class="keys-hint">
+        Fly manually with <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> + <kbd>Q</kbd>/<kbd>E</kbd>, click <b>Capture View as Goal</b>, fly away, and let JEPA navigate back purely from RGB pixels.
+      </div>
+    </div>
+
+    <div class="card-title"><span>3D Visual Navigation Presets</span></div>
+    <div class="presets" id="presetGrid"></div>
+
+    <div class="note">
+      <b>Pure pixel-space planning:</b> On every step, CEM encodes only the two <code>32×32</code> RGB frames into <code>s₀, s_goal ∈ ℝ²⁴</code>, evaluates <code>512 × 6</code> candidate 14-step action sequences through <code>Predictor(s_t, a_t)</code> on Apple Silicon Metal, and executes <code>a₀</code>. No coordinates or simulator queries are ever passed to the planner.
+    </div>
+  </section>
+
+  <!-- RIGHT: Top-Down 3D Map + Elevation + Probe Telemetry + 3D Latent Manifold -->
+  <section class="card">
+    <div class="card-title">
+      <span>Ground-Truth 3D Room Map &amp; Imagined Latent Rollout</span>
+      <span>Human-only diagnostic view</span>
+    </div>
+
+    <div class="map-grid">
+      <canvas id="topMap" class="map-canvas" width="440" height="280"></canvas>
+      <canvas id="elevBar" class="map-canvas" width="78" height="280"></canvas>
+    </div>
+
+    <div class="legend">
+      <span><i class="dot" style="background:var(--accent)"></i>Camera (FOV)</span>
+      <span><i class="dot" style="background:var(--green)"></i>Goal (FOV)</span>
+      <span><i class="dot" style="background:var(--amber)"></i>JEPA 14-Step Imagined Path (Probe)</span>
+      <span><i class="dot" style="background:var(--magenta)"></i>Probe(Encoder(RGB))</span>
+    </div>
+
+    <div class="metrics-grid">
+      <div class="metric-box">
+        <div class="ml">Latent ‖s−s*‖²</div>
+        <div class="mv" id="mLatDist" style="color:var(--accent)">—</div>
+      </div>
+      <div class="metric-box">
+        <div class="ml">3D XYZ Err</div>
+        <div class="mv" id="mXyzErr">—</div>
+      </div>
+      <div class="metric-box">
+        <div class="ml">Yaw Error</div>
+        <div class="mv" id="mYawErr">—</div>
+      </div>
+      <div class="metric-box">
+        <div class="ml">CEM Plan Time</div>
+        <div class="mv" id="mPlanMs">—</div>
+      </div>
+    </div>
+
+    <div class="pose-table">
+      <div>
+        <div class="lbl">True 3D Pose (Simulator)</div>
+        <div id="truePoseStr">—</div>
+      </div>
+      <div>
+        <div class="lbl" style="color:var(--magenta)">Frozen Probe(Encoder(RGB))</div>
+        <div id="probePoseStr">—</div>
+      </div>
+    </div>
+
+    <div class="act-bars">
+      <div class="act-item">
+        <div class="act-top"><span>Forward Thrust</span><span id="actFwdVal">0.00</span></div>
+        <div class="bar-track"><div class="bar-mid"></div><div id="actFwdBar" class="bar-fill"></div></div>
+      </div>
+      <div class="act-item">
+        <div class="act-top"><span>Yaw Turn</span><span id="actYawVal">0.00</span></div>
+        <div class="bar-track"><div class="bar-mid"></div><div id="actYawBar" class="bar-fill"></div></div>
+      </div>
+      <div class="act-item">
+        <div class="act-top"><span>Vertical Climb</span><span id="actZVal">0.00</span></div>
+        <div class="bar-track"><div class="bar-mid"></div><div id="actZBar" class="bar-fill"></div></div>
+      </div>
+    </div>
+
+    <div class="card-title" style="margin-top:2px">
+      <span>3D Latent Manifold ℳ = {Encoder(x)} — Drag to Rotate</span>
+      <div style="display:flex;gap:4px" id="colorModeBtns">
+        <button class="small active-tab" data-cmode="yaw">Yaw</button>
+        <button class="small" data-cmode="z">Z</button>
+        <button class="small" data-cmode="x">X</button>
+        <button class="small" data-cmode="y">Y</button>
+      </div>
+    </div>
+    <canvas id="manifoldCanvas" class="manifold-canvas" width="520" height="220"></canvas>
+  </section>
+</main>
+
+<script>
+const state = {
+  info: null,
+  pose: { x: -0.65, y: 0.0, z: 0.36, yaw: 3.0 },
+  goal: { x: 0.62, y: 0.15, z: 0.80, yaw: 0.30 },
+  probePose: null,
+  path: [],
+  imagined: [],
+  warmStart: null,
+  horizon: 14,
+  running: false,
+  busy: false,
+  stepCount: 0,
+  colorMode: "yaw",
+  rotY: 0.6,
+  rotX: 0.42,
+  dragging: false,
+  lastMouse: null,
+};
+
+function drawRgbPayload(canvas, payload) {
+  if (!payload) return;
+  const { w, h, rgb_b64 } = payload;
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const bin = atob(rgb_b64);
+  const ctx = canvas.getContext("2d");
+  const img = ctx.createImageData(w, h);
+  const dst = img.data;
+  for (let i = 0, j = 0; i < bin.length; i += 3, j += 4) {
+    dst[j] = bin.charCodeAt(i);
+    dst[j + 1] = bin.charCodeAt(i + 1);
+    dst[j + 2] = bin.charCodeAt(i + 2);
+    dst[j + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+function fmtPose(p) {
+  if (!p) return "—";
+  const deg = (p.yaw * 180 / Math.PI).toFixed(0);
+  return `x=${p.x.toFixed(2)} y=${p.y.toFixed(2)} z=${p.z.toFixed(2)} ψ=${deg}°`;
+}
+
+function updateActionBar(barEl, valEl, v) {
+  valEl.textContent = v.toFixed(2);
+  const pct = Math.min(1, Math.abs(v)) * 50;
+  if (v >= 0) {
+    barEl.style.left = "50%";
+    barEl.style.width = `${pct}%`;
+    barEl.style.background = "#38bdf8";
+  } else {
+    barEl.style.left = `${50 - pct}%`;
+    barEl.style.width = `${pct}%`;
+    barEl.style.background = "#fbbf24";
+  }
+}
+
+async function apiPost(url, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+function applyRenderResult(res, isGoal = false) {
+  if (isGoal) {
+    drawRgbPayload(document.getElementById("goalCam"), res.hd);
+    drawRgbPayload(document.getElementById("goalModelIn"), res.model_in);
+    document.getElementById("goalCoordsLabel").textContent = fmtPose(res.pose);
+    return;
+  }
+  state.pose = res.pose;
+  state.probePose = res.probe_pose;
+  drawRgbPayload(document.getElementById("curCam"), res.hd);
+  drawRgbPayload(document.getElementById("curModelIn"), res.model_in);
+  document.getElementById("truePoseStr").textContent = fmtPose(res.pose);
+  document.getElementById("probePoseStr").textContent = fmtPose(res.probe_pose);
+  document.getElementById("stepCounter").textContent = `Step ${state.stepCount}`;
+  if (res.latent_dist !== undefined) {
+    document.getElementById("mLatDist").textContent = res.latent_dist.toFixed(2);
+    document.getElementById("mXyzErr").textContent = res.xyz_err.toFixed(3);
+    document.getElementById("mXyzErr").style.color = res.xyz_err < 0.22 ? "#34d399" : "#e5edf8";
+    document.getElementById("mYawErr").textContent = `${res.yaw_err_deg.toFixed(1)}°`;
+    document.getElementById("mYawErr").style.color = res.yaw_err_deg < 22 ? "#34d399" : "#e5edf8";
+  }
+  drawTopMap();
+  drawElevBar();
+}
+
+async function refreshBoth() {
+  const [curRes, goalRes] = await Promise.all([
+    apiPost("/api/render", { pose: state.pose, goal: state.goal }),
+    apiPost("/api/render", { pose: state.goal }),
+  ]);
+  applyRenderResult(goalRes, true);
+  applyRenderResult(curRes, false);
+}
+
+async function doManualStep(act) {
+  if (state.busy) return;
+  stopAuto();
+  state.busy = true;
+  try {
+    const res = await apiPost("/api/step", { pose: state.pose, action: act, goal: state.goal });
+    state.stepCount += 1;
+    state.path.push({ ...res.pose });
+    state.imagined = [];
+    state.warmStart = null;
+    updateActionBar(document.getElementById("actFwdBar"), document.getElementById("actFwdVal"), act[0]);
+    updateActionBar(document.getElementById("actYawBar"), document.getElementById("actYawVal"), act[1]);
+    updateActionBar(document.getElementById("actZBar"), document.getElementById("actZVal"), act[2]);
+    applyRenderResult(res, false);
+  } finally {
+    state.busy = false;
+  }
+}
+
+async function doPlanStep() {
+  if (state.busy) return false;
+  state.busy = true;
+  document.getElementById("statusText").textContent = "Planning in ℝ²⁴…";
+  try {
+    const res = await apiPost("/api/plan_step", {
+      pose: state.pose,
+      goal: state.goal,
+      horizon: state.horizon,
+      warm_start: state.warmStart,
+      apply: true,
+    });
+    state.stepCount += 1;
+    state.path.push({ ...res.pose });
+    state.imagined = res.plan.imagined_poses || [];
+    const pa = res.plan.planned_actions;
+    if (pa && pa.length === state.horizon) {
+      state.warmStart = pa.slice(1).concat([[0, 0, 0]]);
+    }
+    const [af, ay, az] = res.plan.action;
+    updateActionBar(document.getElementById("actFwdBar"), document.getElementById("actFwdVal"), af);
+    updateActionBar(document.getElementById("actYawBar"), document.getElementById("actYawVal"), ay);
+    updateActionBar(document.getElementById("actZBar"), document.getElementById("actZVal"), az);
+    document.getElementById("mPlanMs").textContent = `${res.plan.plan_ms} ms`;
+    applyRenderResult(res, false);
+
+    const arrived = res.xyz_err < 0.15 && res.yaw_err_deg < 18.0;
+    document.getElementById("statusText").textContent = arrived
+      ? "Goal Reached (Visual Match)"
+      : (state.running ? "Flying via Visual MPC…" : "Ready");
+    return arrived;
+  } finally {
+    state.busy = false;
+  }
+}
+
+function stopAuto() {
+  state.running = false;
+  const btn = document.getElementById("btnAuto");
+  btn.textContent = "Fly Autonomously (Visual JEPA MPC)";
+  btn.classList.remove("running");
+  document.getElementById("statusText").textContent = "Ready";
+}
+
+async function runAutoLoop() {
+  state.running = true;
+  const btn = document.getElementById("btnAuto");
+  btn.textContent = "Stop Autonomous Flight";
+  btn.classList.add("running");
+  let iter = 0;
+  while (state.running && iter < 42) {
+    const arrived = await doPlanStep();
+    iter += 1;
+    if (arrived) {
+      stopAuto();
+      document.getElementById("statusText").textContent = `Goal Reached in ${state.stepCount} steps!`;
+      break;
+    }
+    await new Promise(r => setTimeout(r, 35));
+  }
+  if (state.running) stopAuto();
+}
+
+function drawFovCone(ctx, x, y, yaw, color, radiusPx) {
+  const halfFov = (78 * Math.PI / 180) * 0.5;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  // Canvas y points down; world +y points UP -> screen angle = -yaw
+  ctx.arc(x, y, radiusPx, -yaw - halfFov, -yaw + halfFov);
+  ctx.closePath();
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawTopMap() {
+  if (!state.info) return;
+  const canvas = document.getElementById("topMap");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const pad = 26;
+  const size = Math.min(W - pad * 2, H - pad * 2);
+  const ox = (W - size) / 2;
+  const oy = (H - size) / 2;
+  const toX = x => ox + ((x + 1) / 2) * size;
+  const toY = y => oy + ((1 - y) / 2) * size;
+
+  // Room floor checkerboard
+  const tiles = 8;
+  const ts = size / tiles;
+  for (let i = 0; i < tiles; i++) {
+    for (let j = 0; j < tiles; j++) {
+      ctx.fillStyle = (i + j) % 2 === 0 ? "#141d2e" : "#101725";
+      ctx.fillRect(ox + i * ts, oy + j * ts, ts, ts);
+    }
+  }
+
+  // Colored wall borders matching 3D room colors
+  ctx.lineWidth = 4;
+  // North (+y) Emerald
+  ctx.strokeStyle = "#2ea87e"; ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ox + size, oy); ctx.stroke();
+  // South (-y) Amber
+  ctx.strokeStyle = "#d99b38"; ctx.beginPath(); ctx.moveTo(ox, oy + size); ctx.lineTo(ox + size, oy + size); ctx.stroke();
+  // East (+x) Coral
+  ctx.strokeStyle = "#d95b50"; ctx.beginPath(); ctx.moveTo(ox + size, oy); ctx.lineTo(ox + size, oy + size); ctx.stroke();
+  // West (-x) Indigo
+  ctx.strokeStyle = "#4b6bd1"; ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ox, oy + size); ctx.stroke();
+
+  // Central 3D Monolith
+  const sc = state.info.scene;
+  const px0 = toX(sc.pillar_min[0]), px1 = toX(sc.pillar_max[0]);
+  const py0 = toY(sc.pillar_max[1]), py1 = toY(sc.pillar_min[1]);
+  ctx.fillStyle = "#2b374d";
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(px0, py0, px1 - px0, py1 - py0);
+  ctx.strokeRect(px0, py0, px1 - px0, py1 - py0);
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "9px ui-monospace, monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("z≤0.68", (px0 + px1) / 2, (py0 + py1) / 2 + 3);
+
+  // 4 Landmark spheres
+  for (const lm of sc.landmarks) {
+    ctx.beginPath();
+    ctx.arc(toX(lm.x), toY(lm.y), lm.r * size / 2, 0, Math.PI * 2);
+    ctx.fillStyle = `rgb(${Math.round(lm.rgb[0]*255)},${Math.round(lm.rgb[1]*255)},${Math.round(lm.rgb[2]*255)})`;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.4)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  // Flown path
+  if (state.path.length > 1) {
+    ctx.beginPath();
+    state.path.forEach((p, idx) => {
+      if (idx === 0) ctx.moveTo(toX(p.x), toY(p.y));
+      else ctx.lineTo(toX(p.x), toY(p.y));
+    });
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.72)";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // JEPA Imagined 14-step Latent Trajectory (decoded via frozen read-only probe)
+  if (state.imagined.length > 1) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.setLineDash([4, 3]);
+    state.imagined.forEach((p, idx) => {
+      if (idx === 0) ctx.moveTo(toX(p.x), toY(p.y));
+      else ctx.lineTo(toX(p.x), toY(p.y));
+    });
+    ctx.strokeStyle = "#fbbf24";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    state.imagined.forEach((p, idx) => {
+      ctx.beginPath();
+      ctx.arc(toX(p.x), toY(p.y), idx === state.imagined.length - 1 ? 4 : 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = "#fbbf24";
+      ctx.fill();
+    });
+    ctx.restore();
+  }
+
+  // Goal pose + FOV
+  const gx = toX(state.goal.x), gy = toY(state.goal.y);
+  drawFovCone(ctx, gx, gy, state.goal.yaw, "rgba(52, 211, 153, 0.22)", 34);
+  ctx.beginPath(); ctx.arc(gx, gy, 5.5, 0, Math.PI * 2);
+  ctx.fillStyle = "#34d399"; ctx.fill();
+  ctx.strokeStyle = "#064e3b"; ctx.lineWidth = 1.5; ctx.stroke();
+
+  // Frozen Probe estimate of current pose
+  if (state.probePose) {
+    const px = toX(state.probePose.x), py = toY(state.probePose.y);
+    ctx.beginPath(); ctx.arc(px, py, 7, 0, Math.PI * 2);
+    ctx.strokeStyle = "#e879f9"; ctx.lineWidth = 2; ctx.stroke();
+  }
+
+  // True Current Camera pose + FOV
+  const cx = toX(state.pose.x), cy = toY(state.pose.y);
+  drawFovCone(ctx, cx, cy, state.pose.yaw, "rgba(56, 189, 248, 0.28)", 38);
+  ctx.beginPath(); ctx.arc(cx, cy, 5.5, 0, Math.PI * 2);
+  ctx.fillStyle = "#38bdf8"; ctx.fill();
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.stroke();
+
+  // Compass labels
+  ctx.fillStyle = "#64748b";
+  ctx.font = "10px ui-monospace, monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("N (+y)", ox + size / 2, oy - 8);
+  ctx.fillText("S (-y)", ox + size / 2, oy + size + 14);
+  ctx.textAlign = "right";
+  ctx.fillText("W", ox - 7, oy + size / 2 + 3);
+  ctx.textAlign = "left";
+  ctx.fillText("E", ox + size + 7, oy + size / 2 + 3);
+}
+
+function drawElevBar() {
+  if (!state.info) return;
+  const canvas = document.getElementById("elevBar");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const sc = state.info.scene;
+  const padT = 24, padB = 24;
+  const h = H - padT - padB;
+  const toY = z => padT + (1 - z / sc.ceil_z) * h;
+
+  ctx.fillStyle = "#8ea0bc";
+  ctx.font = "10px ui-monospace, monospace";
+  ctx.textAlign = "center";
+  ctx.fillText("ELEV Z", W / 2, 14);
+
+  // Room height bar
+  ctx.fillStyle = "#111a2b";
+  ctx.fillRect(20, padT, W - 40, h);
+  ctx.strokeStyle = "#2b3b55";
+  ctx.strokeRect(20, padT, W - 40, h);
+
+  // Monolith height zone
+  const my = toY(sc.pillar_max[2]);
+  ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+  ctx.fillRect(20, my, W - 40, padT + h - my);
+  ctx.strokeStyle = "#38bdf8";
+  ctx.beginPath(); ctx.moveTo(16, my); ctx.lineTo(W - 16, my); ctx.stroke();
+
+  // Imagined z trajectory
+  if (state.imagined.length > 1) {
+    ctx.beginPath();
+    state.imagined.forEach((p, idx) => {
+      const x = 24 + (idx / (state.imagined.length - 1)) * (W - 48);
+      const y = toY(Math.max(0, Math.min(sc.ceil_z, p.z)));
+      if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = "#fbbf24";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // Goal z
+  const gy = toY(state.goal.z);
+  ctx.strokeStyle = "#34d399";
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(12, gy); ctx.lineTo(W - 12, gy); ctx.stroke();
+
+  // Current z
+  const cy = toY(state.pose.z);
+  ctx.beginPath(); ctx.arc(W / 2, cy, 5.5, 0, Math.PI * 2);
+  ctx.fillStyle = "#38bdf8"; ctx.fill();
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.stroke();
+
+  ctx.fillStyle = "#94a3b8";
+  ctx.font = "9px ui-monospace, monospace";
+  ctx.fillText(`z=${state.pose.z.toFixed(2)}`, W / 2, H - 8);
+}
+
+function hslColor(t) {
+  return `hsl(${Math.round(((t % 1) + 1) % 1 * 360)}, 82%, 60%)`;
+}
+
+function drawManifold() {
+  if (!state.info || !state.info.manifold_pca) return;
+  const canvas = document.getElementById("manifoldCanvas");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width, H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const pts = state.info.manifold_pca.points;
+  const cy = Math.cos(state.rotY), sy = Math.sin(state.rotY);
+  const cx = Math.cos(state.rotX), sx = Math.sin(state.rotX);
+
+  const proj = pts.map(p => {
+    const x1 = p.p0 * cy - p.p2 * sy;
+    const z1 = p.p0 * sy + p.p2 * cy;
+    const y2 = p.p1 * cx - z1 * sx;
+    const z2 = p.p1 * sx + z1 * cx;
+    const scale = 68 / (4.8 + z2 * 0.35);
+    return { sx: W / 2 + x1 * scale, sy: H / 2 - y2 * scale, z: z2, p };
+  }).sort((a, b) => a.z - b.z);
+
+  for (const q of proj) {
+    let col;
+    if (state.colorMode === "yaw") col = hslColor((q.p.yaw + Math.PI) / (2 * Math.PI));
+    else if (state.colorMode === "z") col = hslColor(0.65 - ((q.p.z - 0.2) / 0.9) * 0.55);
+    else if (state.colorMode === "x") col = hslColor(0.55 - ((q.p.x + 0.9) / 1.8) * 0.5);
+    else col = hslColor(0.85 - ((q.p.y + 0.9) / 1.8) * 0.55);
+
+    const alpha = Math.max(0.28, Math.min(0.95, 0.65 - q.z * 0.08));
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.arc(q.sx, q.sy, 3.0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1.0;
+  const ve = state.info.manifold_pca.var_explained;
+  ctx.fillStyle = "#8ea0bc";
+  ctx.font = "10px ui-monospace, monospace";
+  ctx.fillText(`Top-3 PCA var: ${(ve[0]*100).toFixed(1)}% / ${(ve[1]*100).toFixed(1)}% / ${(ve[2]*100).toFixed(1)}%  (420 encoded camera frames)`, 10, H - 10);
+}
+
+async function loadPreset(pr) {
+  stopAuto();
+  state.pose = { ...pr.start };
+  state.goal = { ...pr.goal };
+  state.horizon = pr.horizon || 14;
+  state.path = [{ ...pr.start }];
+  state.imagined = [];
+  state.warmStart = null;
+  state.stepCount = 0;
+  await refreshBoth();
+}
+
+async function init() {
+  const res = await fetch("/api/info");
+  state.info = await res.json();
+  const m = state.info.probe_metrics;
+  const src = state.info.loaded_from_cache ? "cached" : `${(state.info.train_ms / 1000).toFixed(1)}s`;
+  document.getElementById("headerBadges").innerHTML = `
+    <span class="badge">Params <b>${(state.info.params / 1000).toFixed(0)}K</b> (${src})</span>
+    <span class="badge good">Frozen Probe R²<sub>xyz</sub> <b>${m.mlp_r2_xyz.toFixed(3)}</b> (z=${m.lin_r2_z.toFixed(2)})</span>
+    <span class="badge good">R²<sub>yaw</sub> <b>${m.mlp_r2_yaw.toFixed(3)}</b> (${m.mlp_mae_yaw_deg}° MAE)</span>
+    <span class="badge cyan">8-Step Open-Loop Rollout R²<sub>xyz</sub> <b>${m.rollout8_r2_xyz.toFixed(3)}</b></span>
+  `;
+
+  const pgrid = document.getElementById("presetGrid");
+  state.info.presets.forEach(pr => {
+    const b = document.createElement("button");
+    b.className = "preset-btn";
+    b.innerHTML = `<span class="pt">${pr.name}</span><span class="pd">${pr.desc}</span>`;
+    b.addEventListener("click", () => loadPreset(pr));
+    pgrid.appendChild(b);
+  });
+
+  await loadPreset(state.info.presets[0]);
+  drawManifold();
+}
+
+// Button bindings
+document.getElementById("btnAuto").addEventListener("click", () => {
+  if (state.running) stopAuto();
+  else runAutoLoop();
+});
+document.getElementById("btnStepPlan").addEventListener("click", () => {
+  stopAuto();
+  doPlanStep();
+});
+document.getElementById("btnSetGoal").addEventListener("click", async () => {
+  stopAuto();
+  state.goal = { ...state.pose };
+  state.warmStart = null;
+  await refreshBoth();
+});
+document.getElementById("btnRandStart").addEventListener("click", async () => {
+  stopAuto();
+  const res = await apiPost("/api/random_pose", { goal: state.goal });
+  state.path = [{ ...res.pose }];
+  state.imagined = [];
+  state.warmStart = null;
+  state.stepCount = 0;
+  applyRenderResult(res, false);
+});
+document.getElementById("btnRandGoal").addEventListener("click", async () => {
+  stopAuto();
+  const res = await apiPost("/api/random_pose", {});
+  state.goal = { ...res.pose };
+  state.warmStart = null;
+  await refreshBoth();
+});
+document.getElementById("btnReset").addEventListener("click", () => {
+  stopAuto();
+  state.path = [{ ...state.pose }];
+  state.imagined = [];
+  state.warmStart = null;
+  state.stepCount = 0;
+  drawTopMap();
+  drawElevBar();
+});
+
+document.querySelectorAll("[data-act]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const act = btn.dataset.act.split(",").map(Number);
+    doManualStep(act);
+  });
+});
+
+window.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA") return;
+  const k = e.key.toLowerCase();
+  if (k === "w" || k === "arrowup") { e.preventDefault(); doManualStep([0.85, 0, 0]); }
+  else if (k === "s" || k === "arrowdown") { e.preventDefault(); doManualStep([-0.85, 0, 0]); }
+  else if (k === "a" || k === "arrowleft") { e.preventDefault(); doManualStep([0, 0.85, 0]); }
+  else if (k === "d" || k === "arrowright") { e.preventDefault(); doManualStep([0, -0.85, 0]); }
+  else if (k === "e") { e.preventDefault(); doManualStep([0, 0, 0.85]); }
+  else if (k === "q") { e.preventDefault(); doManualStep([0, 0, -0.85]); }
+});
+
+// Manifold drag & color mode
+const mc = document.getElementById("manifoldCanvas");
+mc.addEventListener("mousedown", e => { state.dragging = true; state.lastMouse = [e.clientX, e.clientY]; });
+window.addEventListener("mouseup", () => { state.dragging = false; });
+window.addEventListener("mousemove", e => {
+  if (!state.dragging || !state.lastMouse) return;
+  const dx = e.clientX - state.lastMouse[0];
+  const dy = e.clientY - state.lastMouse[1];
+  state.lastMouse = [e.clientX, e.clientY];
+  state.rotY += dx * 0.01;
+  state.rotX = Math.max(-1.4, Math.min(1.4, state.rotX + dy * 0.01));
+  drawManifold();
+});
+document.querySelectorAll("[data-cmode]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    state.colorMode = btn.dataset.cmode;
+    document.querySelectorAll("[data-cmode]").forEach(b => b.classList.remove("active-tab"));
+    btn.classList.add("active-tab");
+    drawManifold();
+  });
+});
+
+init();
+</script>
+</body>
+</html>
