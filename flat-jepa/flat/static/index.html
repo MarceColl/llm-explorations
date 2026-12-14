@@ -275,7 +275,7 @@
 <header>
   <div class="brand">
     <h1>Flat-JEPA</h1>
-    <span>4-Room Procedural Flat (doors, roaming pets, pushable clutter, 4 static traps) · Recurrent Spatial JEPA (8×8×16) + 32×32 Bayesian SLAM</span>
+    <span>4-Room Procedural Flat (doors, roaming pets, pushable clutter, 4 static traps) · Recurrent Spatial JEPA (8×8×24) + 32×32 Bayesian SLAM</span>
   </div>
   <div class="badges" id="headerBadges"><span class="badge">Loading…</span></div>
 </header>
@@ -298,7 +298,7 @@
       <div class="latent-box">
         <div class="card-title" style="font-size:10px"><span>8×8 Spatial Belief Energy</span></div>
         <canvas id="latentMap" width="8" height="8"></canvas>
-        <div class="latent-cap">Recurrent <code>s_t ∈ ℝ<sup>8×8×16</sup></code><br>Tracks moving pets &amp; thin rails per patch</div>
+        <div class="latent-cap">Recurrent <code>s_t ∈ ℝ<sup>8×8×24</sup></code><br>Tracks moving pets &amp; thin rails per patch</div>
       </div>
     </div>
 
@@ -720,8 +720,9 @@ async function init() {
   const res = await fetch("/api/info");
   st.info = await res.json();
   const m = st.info.metrics;
+  const ls = st.info.latent_shape.join("×");
   document.getElementById("headerBadges").innerHTML = `
-    <span class="badge">Params <b>${(st.info.params/1000).toFixed(0)}K</b> (8×8×16)</span>
+    <span class="badge">Params <b>${(st.info.params/1000).toFixed(0)}K</b> (${ls})</span>
     <span class="badge good">Unseen 4-Step Hazard Acc <b>${(m.unseen_acc_any_k4*100).toFixed(1)}%</b></span>
     <span class="badge bad">LiDAR Avg Traps <b>${m.lidar_traps}</b></span>
     <span class="badge good">JEPA Avg Traps <b>${m.jepa_traps}</b></span>

@@ -33,15 +33,15 @@ from flat.sim import (
 IMG_SIZE = 64
 LATENT_H = 8
 LATENT_W = 8
-LATENT_C = 16
+LATENT_C = 24
 CACHE_DIR = Path.home() / ".cache" / "flat-jepa"
-CACHE_VERSION = "v1_8x8x16_recurrent_procedural"
+CACHE_VERSION = "v2_8x8x24_1m_recurrent"
 
 
 class FlatSpatialEncoder(nn.Module):
-    """Maps raw 64x64 floor-level RGB (+ fixed CoordConv u,v) -> spatial latent grid s_enc in R^{8x8x16}.
-    Preserves exact 2D patch alignment so thin 2.2cm floor rails, cables, ajar doors & moving pets
-    are never washed out by global pooling.
+    """Maps raw 64x64 floor-level RGB (+ fixed CoordConv u,v) -> spatial latent grid s_enc in R^{8x8x24}.
+    Scaled encoder (~1.1M total JEPA params) with residual 8x8 refinement block for crisp thin rails,
+    ajar door edges, floor clutter, and dynamic pets.
     """
 
     def __init__(self, c_lat: int = LATENT_C, img_size: int = IMG_SIZE) -> None:
@@ -50,15 +50,17 @@ class FlatSpatialEncoder(nn.Module):
         uu, vv = np.meshgrid(grid, grid)
         self._uv = mx.array(np.stack([uu, vv], axis=-1)[None, ...])
 
-        self.c1 = nn.Conv2d(5, 32, kernel_size=4, stride=2, padding=1)    # 64 -> 32
-        self.n1 = nn.LayerNorm(32)
-        self.c2 = nn.Conv2d(32, 64, kernel_size=4, stride=2, padding=1)   # 32 -> 16
-        self.n2 = nn.LayerNorm(64)
-        self.c3 = nn.Conv2d(64, 96, kernel_size=4, stride=2, padding=1)   # 16 -> 8
-        self.n3 = nn.LayerNorm(96)
-        self.c4 = nn.Conv2d(96, 64, kernel_size=3, stride=1, padding=1)   # 8 -> 8
-        self.n4 = nn.LayerNorm(64)
-        self.proj = nn.Conv2d(64, c_lat, kernel_size=1, stride=1, padding=0)
+        self.c1 = nn.Conv2d(5, 48, kernel_size=4, stride=2, padding=1)     # 64 -> 32
+        self.n1 = nn.LayerNorm(48)
+        self.c2 = nn.Conv2d(48, 96, kernel_size=4, stride=2, padding=1)    # 32 -> 16
+        self.n2 = nn.LayerNorm(96)
+        self.c3 = nn.Conv2d(96, 144, kernel_size=4, stride=2, padding=1)   # 16 -> 8
+        self.n3 = nn.LayerNorm(144)
+        self.c4 = nn.Conv2d(144, 144, kernel_size=3, stride=1, padding=1)  # 8 -> 8 residual
+        self.n4 = nn.LayerNorm(144)
+        self.c5 = nn.Conv2d(144, 96, kernel_size=3, stride=1, padding=1)   # 8 -> 8
+        self.n5 = nn.LayerNorm(96)
+        self.proj = nn.Conv2d(96, c_lat, kernel_size=1, stride=1, padding=0)
 
     def __call__(self, x_rgb: mx.array) -> mx.array:
         uv = mx.broadcast_to(self._uv, (x_rgb.shape[0], x_rgb.shape[1], x_rgb.shape[2], 2))
@@ -66,74 +68,76 @@ class FlatSpatialEncoder(nn.Module):
         h = nn.gelu(self.n1(self.c1(h)))
         h = nn.gelu(self.n2(self.c2(h)))
         h = nn.gelu(self.n3(self.c3(h)))
-        h = nn.gelu(self.n4(self.c4(h)))
-        return self.proj(h)  # [B, 8, 8, 16]
+        h = h + nn.gelu(self.n4(self.c4(h)))
+        h = nn.gelu(self.n5(self.c5(h)))
+        return self.proj(h)  # [B, 8, 8, 24]
 
 
 class SpatialBeliefCell(nn.Module):
     """Recurrent latent belief state update: s_t = Fuse(P(s_{t-1}, a_{t-1}), Encoder(rgb_t)).
     Takes prediction residual (s_enc - s_pred) so moving-pet velocity & blind-spot obstacle memory
-    are encoded directly inside the 8x8x16 spatial latent grid!
+    are encoded directly inside the 8x8x24 spatial latent grid!
     """
 
     def __init__(self, c_lat: int = LATENT_C) -> None:
         super().__init__()
-        self.c1 = nn.Conv2d(c_lat * 3, 48, kernel_size=3, stride=1, padding=1)
-        self.n1 = nn.LayerNorm(48)
-        self.cg = nn.Conv2d(48, c_lat, kernel_size=3, stride=1, padding=1)
-        self.cc = nn.Conv2d(48, c_lat, kernel_size=3, stride=1, padding=1)
+        self.c1 = nn.Conv2d(c_lat * 3, 96, kernel_size=3, stride=1, padding=1)
+        self.n1 = nn.LayerNorm(96)
+        self.c2 = nn.Conv2d(96, 96, kernel_size=3, stride=1, padding=1)
+        self.n2 = nn.LayerNorm(96)
+        self.cg = nn.Conv2d(96, c_lat, kernel_size=3, stride=1, padding=1)
+        self.cc = nn.Conv2d(96, c_lat, kernel_size=3, stride=1, padding=1)
 
     def __call__(self, s_pred: mx.array, s_enc: mx.array) -> mx.array:
         x = mx.concatenate([s_pred, s_enc, s_enc - s_pred], axis=-1)
         h = nn.gelu(self.n1(self.c1(x)))
+        h = h + nn.gelu(self.n2(self.c2(h)))
         gate = mx.sigmoid(self.cg(h))
         corr = self.cc(h)
         return (1.0 - gate) * s_pred + gate * (s_enc + 0.25 * corr)
 
 
 class FlatSpatialPredictor(nn.Module):
-    """Action-conditioned spatial dynamics: P(s_t in R^{8x8x16}, a_t=(v, omega)) -> s_{t+1} in R^{8x8x16}.
-    3x3 spatial convolutions natively model horizontal azimuth shift (omega) and radial depth flow (v)
-    plus dynamic moving-pet trajectories in latent space!
-    """
+    """Action-conditioned spatial dynamics: P(s_t in R^{8x8x24}, a_t=(v, omega)) -> s_{t+1} in R^{8x8x24}."""
 
-    def __init__(self, c_lat: int = LATENT_C, hidden: int = 64) -> None:
+    def __init__(self, c_lat: int = LATENT_C, hidden: int = 112) -> None:
         super().__init__()
         self.c1 = nn.Conv2d(c_lat + 2, hidden, kernel_size=3, stride=1, padding=1)
         self.n1 = nn.LayerNorm(hidden)
         self.c2 = nn.Conv2d(hidden, hidden, kernel_size=3, stride=1, padding=1)
         self.n2 = nn.LayerNorm(hidden)
-        self.c3 = nn.Conv2d(hidden, c_lat, kernel_size=3, stride=1, padding=1)
+        self.c3 = nn.Conv2d(hidden, hidden, kernel_size=3, stride=1, padding=1)
+        self.n3 = nn.LayerNorm(hidden)
+        self.c4 = nn.Conv2d(hidden, c_lat, kernel_size=3, stride=1, padding=1)
 
     def __call__(self, s: mx.array, a: mx.array) -> mx.array:
         bsz, h_g, w_g, _ = s.shape
         a_map = mx.broadcast_to(a[:, None, None, :], (bsz, h_g, w_g, 2))
         h = nn.gelu(self.n1(self.c1(mx.concatenate([s, a_map], axis=-1))))
         h = h + nn.gelu(self.n2(self.c2(h)))
-        return s + self.c3(h)
+        h = h + nn.gelu(self.n3(self.c3(h)))
+        return s + self.c4(h)
 
 
 class SpatialHazardHead(nn.Module):
-    """Spatial + max-pool hazard head from s in R^{8x8x16} -> [6 hazard logits, v_progress].
-    Max-pooling across the 8x8 spatial patches ensures even a SINGLE patch spotting a thin 2.2cm rail,
-    cable, or moving cat triggers immediately!
-    """
+    """Spatial + max-pool hazard head from s in R^{8x8x24} -> [6 hazard logits, v_progress]."""
 
     def __init__(self, c_lat: int = LATENT_C) -> None:
         super().__init__()
-        self.c1 = nn.Conv2d(c_lat, 32, kernel_size=3, stride=1, padding=1)
-        self.n1 = nn.LayerNorm(32)
-        self.fc1 = nn.Linear(64, 64)
-        self.fc2 = nn.Linear(64, HAZARD_DIM + 1)
+        self.c1 = nn.Conv2d(c_lat, 64, kernel_size=3, stride=1, padding=1)
+        self.n1 = nn.LayerNorm(64)
+        self.fc1 = nn.Linear(128, 96)
+        self.n2 = nn.LayerNorm(96)
+        self.fc2 = nn.Linear(96, HAZARD_DIM + 1)
 
     def spatial_features(self, s: mx.array) -> mx.array:
-        return nn.gelu(self.n1(self.c1(s)))  # [B, 8, 8, 32]
+        return nn.gelu(self.n1(self.c1(s)))  # [B, 8, 8, 64]
 
     def __call__(self, s: mx.array) -> mx.array:
         f = self.spatial_features(s)
         f_mean = mx.mean(f, axis=(1, 2))
         f_max = mx.max(f, axis=(1, 2))
-        h = nn.gelu(self.fc1(mx.concatenate([f_mean, f_max], axis=-1)))
+        h = nn.gelu(self.n2(self.fc1(mx.concatenate([f_mean, f_max], axis=-1))))
         return self.fc2(h)
 
 
@@ -142,9 +146,9 @@ class SpatialIDMHead(nn.Module):
 
     def __init__(self, c_lat: int = LATENT_C) -> None:
         super().__init__()
-        self.fc1 = nn.Linear(c_lat * 4, 96)
-        self.n1 = nn.LayerNorm(96)
-        self.fc2 = nn.Linear(96, 2)
+        self.fc1 = nn.Linear(c_lat * 4, 128)
+        self.n1 = nn.LayerNorm(128)
+        self.fc2 = nn.Linear(128, 2)
 
     def __call__(self, s0: mx.array, s1: mx.array) -> mx.array:
         p0 = mx.concatenate([mx.mean(s0, axis=(1, 2)), mx.max(s0, axis=(1, 2))], axis=-1)
@@ -247,11 +251,11 @@ class FlatJEPAEngine:
     def __init__(
         self,
         *,
-        n_episodes: int = 900,
+        n_episodes: int = 1800,
         ep_len: int = 24,
         burn_in: int = 2,
         unroll_k: int = 4,
-        steps: int = 3600,
+        steps: int = 6500,
         seed: int = 42,
         use_cache: bool = True,
         retrain: bool = False,
@@ -354,8 +358,9 @@ class FlatJEPAEngine:
                 min_wp_d = mx.minimum(min_wp_d, d_wp)
 
             end_wp_d = mx.sqrt((x - wp_xy[0]) ** 2 + (y - wp_xy[1]) ** 2 + 1e-6)
-            rev_pen = 0.22 * mx.sum(nn.relu(-acts[:, :, 0]), axis=1)
-            fwd_bonus = -0.70 * mx.mean(acts[:, :, 0], axis=1)
+            # Strong reverse penalty + forward-camera alignment: never moonwalk backwards to hide traps from FOV!
+            rev_pen = 3.5 * mx.sum(nn.relu(-acts[:, :, 0]), axis=1)
+            fwd_bonus = -0.75 * mx.mean(acts[:, :, 0], axis=1)
             ctrl = 0.012 * mx.sum(acts * acts, axis=(1, 2))
             return 1.2 * end_wp_d + 4.4 * min_wp_d + haz_cost + wall_pen + rev_pen + fwd_bonus + ctrl
 
@@ -364,20 +369,20 @@ class FlatJEPAEngine:
     def train(
         self,
         *,
-        n_episodes: int = 900,
+        n_episodes: int = 1800,
         ep_len: int = 24,
         burn_in: int = 2,
         unroll_k: int = 4,
-        steps: int = 3600,
-        batch_size: int = 48,
+        steps: int = 6500,
+        batch_size: int = 64,
     ) -> None:
         t0 = time.perf_counter()
         tr = generate_procedural_flat_dataset(n_episodes=n_episodes, ep_len=ep_len, img_size=IMG_SIZE, base_seed=10)
-        ev = generate_procedural_flat_dataset(n_episodes=120, ep_len=ep_len, img_size=IMG_SIZE, base_seed=777)
+        ev = generate_procedural_flat_dataset(n_episodes=160, ep_len=ep_len, img_size=IMG_SIZE, base_seed=777)
 
         tr_h = tr["hazards"]
         pos_rates = np.clip(np.mean(tr_h, axis=(0, 1)), 0.005, 0.5)
-        raw_pw = np.clip(np.sqrt((1.0 - pos_rates) / pos_rates), 1.4, 4.5).astype(np.float32)
+        raw_pw = np.clip(np.sqrt((1.0 - pos_rates) / pos_rates), 1.4, 5.0).astype(np.float32)
         pos_w_mx = mx.array(raw_pw, dtype=mx.float32)
 
         win_len = burn_in + unroll_k
@@ -389,7 +394,7 @@ class FlatJEPAEngine:
                     fail_windows.append((ep, st_i))
         fail_arr = np.array(fail_windows, dtype=np.int32)
 
-        lr_sched = optim.cosine_decay(1.6e-3, steps, end=1.0e-4)
+        lr_sched = optim.cosine_decay(1.4e-3, steps, end=6.0e-5)
         opt = optim.AdamW(learning_rate=lr_sched, weight_decay=1e-4)
         mdl = self.model
         act_w = mx.array([2.2, 0.8], dtype=mx.float32)
@@ -478,7 +483,7 @@ class FlatJEPAEngine:
                 mx.array(tr_a[ep_idx[:, None], a_offs]),
                 mx.array(tr_h[ep_idx[:, None], t_offs]),
             )
-            if step == 1 or step % 600 == 0 or step == steps:
+            if step == 1 or step % 1000 == 0 or step == steps:
                 mx.eval(st, tot, pl, vl, cl, il, hl)
                 self.train_history.append(
                     {
@@ -555,7 +560,10 @@ class FlatJEPAEngine:
 
         for _ in range(n_iters):
             cand = mean[None, :, :] + std[None, :, :] * rng.normal(0.0, 1.0, size=(n_samples, horizon, 2)).astype(np.float32)
-            cand = np.clip(cand, -1.0, 1.0)
+            # Camera-first control: CEM plans forward drive & in-place pivots (v in [-0.10, 1.0]);
+            # full reverse is reserved for the proprioceptive escape reflex so the robot always looks where it drives!
+            cand[:, :, 0] = np.clip(cand[:, :, 0], -0.10, 1.0)
+            cand[:, :, 1] = np.clip(cand[:, :, 1], -1.0, 1.0)
             costs = self._compiled_cem(s0_rep, pose0_mx, wp_mx, mx.array(cand))
             mx.eval(costs)
             c_np = np.asarray(costs, dtype=np.float32)

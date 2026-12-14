@@ -1071,8 +1071,24 @@ def generate_procedural_flat_dataset(
     idx = 0
     for ep in range(n_episodes):
         layout = sample_random_flat(base_seed * 10000 + ep)
-        # 25% of episodes start near a trap or pet so training has rich rare-trap & dynamic-pet interactions
-        p = random_valid_flat_pose(layout, rng, avoid_traps=(rng.random() < 0.25))
+        # Mix starts: 20% near a roaming pet (teaches dynamic pet velocity!), 25% clean floor, 55% anywhere
+        u_start = rng.random()
+        if u_start < 0.20 and layout.pets:
+            pet = layout.pets[int(rng.integers(0, len(layout.pets)))]
+            placed_near = False
+            for _ in range(40):
+                ang = float(rng.uniform(-math.pi, math.pi))
+                dist = float(rng.uniform(0.32, 0.72))
+                px, py = pet.x + math.cos(ang) * dist, pet.y + math.sin(ang) * dist
+                if not hits_solid_flat(layout, px, py):
+                    yaw_to_pet = math.atan2(pet.y - py, pet.x - px) + float(rng.normal(0.0, 0.35))
+                    p = FlatPose(px, py, (yaw_to_pet + math.pi) % (2 * math.pi) - math.pi)
+                    placed_near = True
+                    break
+            if not placed_near:
+                p = random_valid_flat_pose(layout, rng, avoid_traps=False)
+        else:
+            p = random_valid_flat_pose(layout, rng, avoid_traps=(u_start > 0.75))
         poses[ep, 0] = p.as_array()
         init_out = step_flat_robot(layout, p, (0.0, 0.0), rng, advance_pets=False)
         proprios[ep, 0] = init_out.proprio
