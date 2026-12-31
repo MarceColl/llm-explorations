@@ -382,8 +382,8 @@
 <body>
 <header>
   <div class="brand">
-    <h1>Nav3D Visual JEPA</h1>
-    <span>Pixel-only 3D world model · 32×32 RGB → ℝ<sup>24</sup> · zero coordinates, zero pixel decoder</span>
+    <h1>Nav3D Visual JEPA · SADL + INTACT</h1>
+    <span>Pixel-only 3D world model · 32×32 RGB → ℝ<sup>24</sup> · SADL supply gate + INTACT shared intent-to-action</span>
   </div>
   <div class="badges" id="headerBadges">
     <span class="badge">Loading model…</span>
@@ -425,8 +425,17 @@
       </div>
     </div>
 
+    <div class="controls-row" id="plannerModeRow" style="background:#0d1320;border:1px solid var(--border);border-radius:8px;padding:6px 8px;justify-content:space-between">
+      <span style="font-size:11px;color:var(--muted);font-weight:600">PLANNER:</span>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="small active-tab" data-pmode="direct">INTACT Direct (0 search)</button>
+        <button class="small" data-pmode="actor_cem">INTACT + Guarded CEM (1k)</button>
+        <button class="small" data-pmode="pure_cem">Pure CEM (3k)</button>
+      </div>
+    </div>
+
     <div class="controls-row">
-      <button id="btnAuto" class="primary">Fly Autonomously (Visual JEPA MPC)</button>
+      <button id="btnAuto" class="primary">Fly Autonomously</button>
       <button id="btnStepPlan">Plan + Step 1×</button>
       <button id="btnSetGoal" class="goal-btn">Capture View as Goal</button>
       <button id="btnRandStart" class="small">Random Start</button>
@@ -455,8 +464,8 @@
     <div class="card-title"><span>3D Visual Navigation Presets</span></div>
     <div class="presets" id="presetGrid"></div>
 
-    <div class="note">
-      <b>Pure pixel-space planning:</b> On every step, CEM encodes only the two <code>32×32</code> RGB frames into <code>s₀, s_goal ∈ ℝ²⁴</code>, evaluates <code>512 × 6</code> candidate 14-step action sequences through <code>Predictor(s_t, a_t)</code> on Apple Silicon Metal, and executes <code>a₀</code>. No coordinates or simulator queries are ever passed to the planner.
+    <div class="note" id="plannerNote">
+      <b>SADL + INTACT pixel-space control:</b> Switch live between <code>INTACT Direct</code> (0 search candidates, ~0.7 ms via shared <code>[z; m; z⊙m; a⁻]</code> operator), <code>INTACT + Guarded CEM</code> (1,024 candidates initialized from Direct, detours around monolith), and classic <code>Pure CEM</code> (3,072 candidates). Zero coordinates ever enter the planner.
     </div>
   </section>
 
@@ -493,7 +502,7 @@
         <div class="mv" id="mYawErr">—</div>
       </div>
       <div class="metric-box">
-        <div class="ml">CEM Plan Time</div>
+        <div class="ml" id="mPlanLabel">Plan Time (Direct)</div>
         <div class="mv" id="mPlanMs">—</div>
       </div>
     </div>
@@ -546,7 +555,9 @@ const state = {
   path: [],
   imagined: [],
   warmStart: null,
-  horizon: 14,
+  prevAction: [0, 0, 0],
+  plannerMode: "direct",
+  horizon: 12,
   running: false,
   busy: false,
   stepCount: 0,
@@ -650,6 +661,7 @@ async function doManualStep(act) {
     state.path.push({ ...res.pose });
     state.imagined = [];
     state.warmStart = null;
+    state.prevAction = [...act];
     updateActionBar(document.getElementById("actFwdBar"), document.getElementById("actFwdVal"), act[0]);
     updateActionBar(document.getElementById("actYawBar"), document.getElementById("actYawVal"), act[1]);
     updateActionBar(document.getElementById("actZBar"), document.getElementById("actZVal"), act[2]);
@@ -662,13 +674,16 @@ async function doManualStep(act) {
 async function doPlanStep() {
   if (state.busy) return false;
   state.busy = true;
-  document.getElementById("statusText").textContent = "Planning in ℝ²⁴…";
+  const modeLabels = { direct: "INTACT Direct", actor_cem: "INTACT + CEM", pure_cem: "Pure CEM" };
+  document.getElementById("statusText").textContent = `${modeLabels[state.plannerMode]} in ℝ²⁴…`;
   try {
     const res = await apiPost("/api/plan_step", {
       pose: state.pose,
       goal: state.goal,
       horizon: state.horizon,
+      mode: state.plannerMode,
       warm_start: state.warmStart,
+      prev_action: state.prevAction,
       apply: true,
     });
     state.stepCount += 1;
@@ -679,16 +694,18 @@ async function doPlanStep() {
       state.warmStart = pa.slice(1).concat([[0, 0, 0]]);
     }
     const [af, ay, az] = res.plan.action;
+    state.prevAction = [af, ay, az];
     updateActionBar(document.getElementById("actFwdBar"), document.getElementById("actFwdVal"), af);
     updateActionBar(document.getElementById("actYawBar"), document.getElementById("actYawVal"), ay);
     updateActionBar(document.getElementById("actZBar"), document.getElementById("actZVal"), az);
+    document.getElementById("mPlanLabel").textContent = `${modeLabels[state.plannerMode]} · ${res.plan.candidates} cands`;
     document.getElementById("mPlanMs").textContent = `${res.plan.plan_ms} ms`;
     applyRenderResult(res, false);
 
-    const arrived = res.xyz_err < 0.15 && res.yaw_err_deg < 18.0;
+    const arrived = res.xyz_err < 0.16 && res.yaw_err_deg < 20.0;
     document.getElementById("statusText").textContent = arrived
       ? "Goal Reached (Visual Match)"
-      : (state.running ? "Flying via Visual MPC…" : "Ready");
+      : (state.running ? `Flying (${modeLabels[state.plannerMode]})…` : "Ready");
     return arrived;
   } finally {
     state.busy = false;
@@ -698,7 +715,7 @@ async function doPlanStep() {
 function stopAuto() {
   state.running = false;
   const btn = document.getElementById("btnAuto");
-  btn.textContent = "Fly Autonomously (Visual JEPA MPC)";
+  btn.textContent = "Fly Autonomously";
   btn.classList.remove("running");
   document.getElementById("statusText").textContent = "Ready";
 }
@@ -974,6 +991,7 @@ async function loadPreset(pr) {
   state.path = [{ ...pr.start }];
   state.imagined = [];
   state.warmStart = null;
+  state.prevAction = [0, 0, 0];
   state.stepCount = 0;
   await refreshBoth();
 }
@@ -982,12 +1000,13 @@ async function init() {
   const res = await fetch("/api/info");
   state.info = await res.json();
   const m = state.info.probe_metrics;
+  const g = state.info.sadl_geometry || {};
   const src = state.info.loaded_from_cache ? "cached" : `${(state.info.train_ms / 1000).toFixed(1)}s`;
   document.getElementById("headerBadges").innerHTML = `
     <span class="badge">Params <b>${(state.info.params / 1000).toFixed(0)}K</b> (${src})</span>
-    <span class="badge good">Frozen Probe R²<sub>xyz</sub> <b>${m.mlp_r2_xyz.toFixed(3)}</b> (z=${m.lin_r2_z.toFixed(2)})</span>
-    <span class="badge good">R²<sub>yaw</sub> <b>${m.mlp_r2_yaw.toFixed(3)}</b> (${m.mlp_mae_yaw_deg}° MAE)</span>
-    <span class="badge cyan">8-Step Open-Loop Rollout R²<sub>xyz</sub> <b>${m.rollout8_r2_xyz.toFixed(3)}</b></span>
+    <span class="badge cyan">SADL f<sub>H</sub> <b>${(g.f_H ?? 0).toFixed(3)}</b> · erank <b>${(g.erank_H ?? 0).toFixed(1)}</b></span>
+    <span class="badge good">Probe R²<sub>xyz</sub> <b>${m.mlp_r2_xyz.toFixed(3)}</b> · R²<sub>yaw</sub> <b>${m.mlp_r2_yaw.toFixed(3)}</b></span>
+    <span class="badge cyan">8-Step Rollout R²<sub>xyz</sub> <b>${m.rollout8_r2_xyz.toFixed(3)}</b> (${m.rollout8_mae_deg}°)</span>
   `;
 
   const pgrid = document.getElementById("presetGrid");
@@ -1002,6 +1021,15 @@ async function init() {
   await loadPreset(state.info.presets[0]);
   drawManifold();
 }
+
+document.querySelectorAll("[data-pmode]").forEach(btn => {
+  btn.addEventListener("click", () => {
+    state.plannerMode = btn.dataset.pmode;
+    state.warmStart = null;
+    document.querySelectorAll("[data-pmode]").forEach(b => b.classList.remove("active-tab"));
+    btn.classList.add("active-tab");
+  });
+});
 
 // Button bindings
 document.getElementById("btnAuto").addEventListener("click", () => {
@@ -1024,6 +1052,7 @@ document.getElementById("btnRandStart").addEventListener("click", async () => {
   state.path = [{ ...res.pose }];
   state.imagined = [];
   state.warmStart = null;
+  state.prevAction = [0, 0, 0];
   state.stepCount = 0;
   applyRenderResult(res, false);
 });
@@ -1039,6 +1068,7 @@ document.getElementById("btnReset").addEventListener("click", () => {
   state.path = [{ ...state.pose }];
   state.imagined = [];
   state.warmStart = null;
+  state.prevAction = [0, 0, 0];
   state.stepCount = 0;
   drawTopMap();
   drawElevBar();

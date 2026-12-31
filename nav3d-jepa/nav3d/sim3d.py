@@ -353,3 +353,97 @@ def generate_3d_dataset(
         chunks.append(renderer.render_batch(flat_poses[i : i + 512]))
     frames = np.concatenate(chunks, axis=0).reshape(n_episodes, ep_len + 1, img_size, img_size, 3)
     return frames, acts_all, poses_all
+
+
+def _steer_toward(cur: Pose3D, tgt: Pose3D, rng: np.random.Generator, noise_std: float = 0.06) -> np.ndarray:
+    """Geometric 3D waypoint follower (detours around or climbs over the central monolith)."""
+    dx = tgt.x - cur.x
+    dy = tgt.y - cur.y
+    dist_xy = math.hypot(dx, dy)
+
+    aim_x, aim_y, aim_z = tgt.x, tgt.y, tgt.z
+    if dist_xy > 0.25 and cur.z < 0.78:
+        blocked = False
+        for frac in (0.25, 0.5, 0.75):
+            if abs(cur.x + frac * dx) < 0.30 and abs(cur.y + frac * dy) < 0.44:
+                blocked = True
+                break
+        if blocked:
+            if cur.z > 0.52 or tgt.z > 0.65:
+                aim_z = 0.88
+            else:
+                side = 1.0 if (cur.y + tgt.y) >= 0.0 else -1.0
+                aim_x = 0.0
+                aim_y = side * 0.62
+
+    adx = aim_x - cur.x
+    ady = aim_y - cur.y
+    adist = math.hypot(adx, ady)
+
+    if dist_xy > 0.14:
+        desired_yaw = math.atan2(ady, adx)
+        yaw_diff = (desired_yaw - cur.yaw + math.pi) % (2.0 * math.pi) - math.pi
+        a_yaw = np.clip(yaw_diff / STEP_YAW, -1.0, 1.0)
+        align = max(0.0, math.cos(yaw_diff))
+        a_fwd = np.clip((adist / STEP_FWD) * (0.25 + 0.75 * align), 0.0, 1.0)
+        if abs(yaw_diff) > 1.35:
+            a_fwd = 0.08
+    else:
+        yaw_diff = (tgt.yaw - cur.yaw + math.pi) % (2.0 * math.pi) - math.pi
+        a_yaw = np.clip(yaw_diff / STEP_YAW, -1.0, 1.0)
+        a_fwd = np.clip((dx * math.cos(cur.yaw) + dy * math.sin(cur.yaw)) / STEP_FWD, -0.5, 0.5)
+
+    a_z = np.clip((aim_z - cur.z) / STEP_Z, -1.0, 1.0)
+    act = np.array([a_fwd, a_yaw, a_z], dtype=np.float32)
+    if noise_std > 0:
+        act = act + rng.normal(0.0, noise_std, size=3).astype(np.float32)
+    return np.clip(act, -1.0, 1.0)
+
+
+def generate_goal_3d_dataset(
+    n_episodes: int = 2000,
+    ep_len: int = 24,
+    *,
+    img_size: int = 32,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Generate reward-free offline RGB+action trajectories moving coherently between 3D room poses.
+    Records each episode's arrival step `arr_t` so INTACT goal-intent clips never cross waypoint switches.
+    Zero coordinates ever enter JEPA!
+    """
+    rng = np.random.default_rng(seed)
+    poses_all = np.zeros((n_episodes, ep_len + 1, 4), dtype=np.float32)
+    acts_all = np.zeros((n_episodes, ep_len, 3), dtype=np.float32)
+    arr_t = np.full((n_episodes,), ep_len, dtype=np.int32)
+
+    for ep in range(n_episodes):
+        p = random_valid_pose(rng)
+        tgt = random_valid_pose(rng)
+        for _ in range(12):
+            if math.sqrt((p.x - tgt.x) ** 2 + (p.y - tgt.y) ** 2 + (p.z - tgt.z) ** 2) > 0.70:
+                break
+            tgt = random_valid_pose(rng)
+        poses_all[ep, 0] = p.as_array()
+        noise = 0.04 if (ep % 5 != 0) else 0.14
+        reached = False
+        for t in range(ep_len):
+            d_xyz = math.sqrt((p.x - tgt.x) ** 2 + (p.y - tgt.y) ** 2 + (p.z - tgt.z) ** 2)
+            ang = abs((p.yaw - tgt.yaw + math.pi) % (2.0 * math.pi) - math.pi)
+            if not reached and d_xyz < 0.14 and ang < 0.25:
+                arr_t[ep] = max(t, 6)
+                reached = True
+                tgt = random_valid_pose(rng)
+            act = _steer_toward(p, tgt, rng, noise_std=noise)
+            nxt = step_pose(p, act)
+            if abs(nxt.x - p.x) + abs(nxt.y - p.y) + abs(nxt.z - p.z) < 0.012 and abs(act[0]) > 0.2:
+                act = np.array([0.2, float(rng.choice([-1.0, 1.0])), float(rng.uniform(0.3, 1.0))], dtype=np.float32)
+                nxt = step_pose(p, act)
+            acts_all[ep, t] = act
+            poses_all[ep, t + 1] = nxt.as_array()
+            p = nxt
+
+    renderer = Renderer3D(width=img_size, height=img_size)
+    flat_poses = poses_all.reshape(-1, 4)
+    chunks = [renderer.render_batch(flat_poses[i : i + 512]) for i in range(0, len(flat_poses), 512)]
+    frames = np.concatenate(chunks, axis=0).reshape(n_episodes, ep_len + 1, img_size, img_size, 3)
+    return frames, acts_all, poses_all, arr_t

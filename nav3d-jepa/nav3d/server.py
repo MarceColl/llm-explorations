@@ -86,9 +86,10 @@ def _render_state(
     pose: Pose3D,
     goal: Pose3D | None = None,
 ) -> dict[str, Any]:
+    engine.model.eval()
     hd_rgb = engine.renderer_hd.render_one(pose)
     lo_rgb = engine.renderer_model.render_one(pose)
-    z_cur = engine.model.encoder(mx.array(lo_rgb[None, ...]))
+    _, z_cur = engine.model.encode_z(mx.array(lo_rgb[None, ...]))
     dec = engine.decode_latents_probe(z_cur)[0]
     out: dict[str, Any] = {
         "pose": pose.as_dict(),
@@ -103,7 +104,7 @@ def _render_state(
     }
     if goal is not None:
         g_lo = engine.renderer_model.render_one(goal)
-        z_goal = engine.model.encoder(mx.array(g_lo[None, ...]))
+        _, z_goal = engine.model.encode_z(mx.array(g_lo[None, ...]))
         mx.eval(z_cur, z_goal)
         dist = float(mx.sum((z_cur - z_goal) ** 2).item())
         d_xyz = math.sqrt((pose.x - goal.x) ** 2 + (pose.y - goal.y) ** 2 + (pose.z - goal.z) ** 2)
@@ -159,6 +160,7 @@ def make_handler(engine: Nav3DJEPAEngine) -> type[BaseHTTPRequestHandler]:
                         "loaded_from_cache": engine.loaded_from_cache,
                         "train_history": engine.train_history,
                         "probe_metrics": engine.probe_metrics.as_dict(),
+                        "sadl_geometry": engine.sadl_geometry,
                         "manifold_pca": engine.manifold_pca,
                         "scene": {
                             "room_half": ROOM_HALF,
@@ -205,11 +207,22 @@ def make_handler(engine: Nav3DJEPAEngine) -> type[BaseHTTPRequestHandler]:
                 if path == "/api/plan_step":
                     pose = _pose_from_dict(body["pose"])
                     goal = _pose_from_dict(body["goal"])
-                    horizon = int(body.get("horizon", 14))
+                    horizon = int(body.get("horizon", 12))
+                    mode = str(body.get("mode", "direct"))
+                    if mode not in ("direct", "actor_cem", "pure_cem"):
+                        mode = "direct"
                     apply_step = bool(body.get("apply", True))
                     warm_raw = body.get("warm_start")
                     warm = np.array(warm_raw, dtype=np.float32) if warm_raw else None
-                    plan = engine.plan_cem_step(pose, goal, horizon=horizon, warm_start=warm)
+                    prev_act = body.get("prev_action")
+                    plan = engine.plan_step(
+                        pose,
+                        goal,
+                        mode=mode,
+                        horizon=horizon,
+                        warm_start=warm,
+                        prev_action=prev_act,
+                    )
                     nxt = step_pose(pose, plan["action"]) if apply_step else pose
                     state = _render_state(engine, nxt, goal)
                     state["plan"] = plan
@@ -241,8 +254,10 @@ def main() -> None:
     assert engine.probe_metrics is not None
     m = engine.probe_metrics
     src = "cached weights" if engine.loaded_from_cache else f"trained in {engine.train_ms/1000:.1f}s"
+    g = engine.sadl_geometry
     print(
         f"Ready ({src}, {engine.param_count:,} params) | "
+        f"SADL f_H={g.get('f_H', 0):.3f} erank={g.get('erank_H', 0):.1f} | "
         f"MLP probe R2_xyz={m.mlp_r2_xyz:.3f} R2_yaw={m.mlp_r2_yaw:.3f} | "
         f"8-step open-loop rollout R2_xyz={m.rollout8_r2_xyz:.3f} yaw MAE={m.rollout8_mae_deg:.1f} deg"
     )
